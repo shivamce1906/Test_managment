@@ -11,6 +11,13 @@ export interface IWaNumber extends Document {
     userTokenEnc: string;
     apiKeyEnc?: string;
     webhookSecretEnc?: string;
+    /** IB integration token (`ibit_…`): reads templates, chats and the profile. The API key can't. */
+    integrationTokenEnc?: string;
+    /** Meta WhatsApp Business Account id, learned when the API key is verified. */
+    wabaId?: string;
+    /** Live socket state. `revoked` = IB sent force_logout; chats then arrive by polling. */
+    liveStatus?: 'connected' | 'revoked' | 'polling';
+    liveStatusAt?: Date;
   };
   aisensy?: {
     apiKeyEnc: string;
@@ -35,6 +42,10 @@ const waNumberSchema = new Schema<IWaNumber>(
       userTokenEnc: { type: String },
       apiKeyEnc: { type: String },
       webhookSecretEnc: { type: String },
+      integrationTokenEnc: { type: String },
+      wabaId: { type: String },
+      liveStatus: { type: String, enum: ['connected', 'revoked', 'polling'] },
+      liveStatusAt: { type: Date },
     },
     aisensy: {
       apiKeyEnc: { type: String },

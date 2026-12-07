@@ -6,6 +6,8 @@ export const configureWaNumberSchema = z.object({
   uid: z.string().optional(),
   userToken: z.string().optional(),
   apiKey: z.string().optional(),
+  /** IB integration token (`ibit_…`), needed for template sync and receiving chats. */
+  integrationToken: z.string().regex(/^ibit_[A-Za-z0-9]+$/, 'Integration token starts with ibit_').optional(),
   projectId: z.string().optional(),
   webhookSecret: z.string().optional().default('default-webhook-secret'),
   branchIds: z.array(objectIdSchema).optional(),

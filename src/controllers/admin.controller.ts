@@ -3,6 +3,7 @@ import {
   authService,
   businessService,
   configureWaNumber,
+  getWaNumbers,
   createImportJob,
   confirmImportJob,
   getImportJobs,
@@ -125,6 +126,15 @@ export class AdminController {
     try {
       const result = await configureWaNumber(req.ctx, req.body, req.params.id);
       res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  /** The business's WhatsApp numbers: uid, WABA id, whether the integration token is saved, live status. */
+  public static async getWaConfig(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      res.json(await getWaNumbers(req.ctx, req.params.id));
     } catch (err) {
       next(err);
     }

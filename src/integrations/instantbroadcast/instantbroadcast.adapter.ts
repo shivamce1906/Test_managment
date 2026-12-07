@@ -13,6 +13,8 @@ export interface SendMessageOptions {
   campaignName?: string;
   text?: string;
   templateName?: string;
+  /** Template category, used for the cost estimate (marketing costs more). */
+  templateCategory?: string;
   variables?: string[];
   templateParams?: string[];
   mediaUrl?: string;
@@ -25,8 +27,66 @@ export interface SendMessageResult {
   providerMessageId?: string;
   status: 'queued' | 'sent' | 'failed';
   error?: string;
+  /** Set when IB refused a free-text message because the 24-hour window is closed. */
+  errorCode?: 'WINDOW_CLOSED';
   costPaise?: number;
   lowBalance?: boolean;
+}
+
+export interface IbTemplate {
+  name: string;
+  language: string;
+  category: 'marketing' | 'utility' | 'authentication';
+  body: string;
+  variables: string[];
+  status: 'approved' | 'pending' | 'rejected';
+  headerType: 'none' | 'text' | 'image' | 'video' | 'document';
+  buttonCount: number;
+}
+
+/** Tokens used by local and test setups; they never reach Instant Broadcast. */
+export function isMockToken(token?: string): boolean {
+  return !token || token === 'mock-aisensy-key' || token === 'key' || token.startsWith('mock');
+}
+
+/** Raised when IB refuses a credential or answers in a way we can't use. Never swallowed into `[]`. */
+export class InstantBroadcastError extends Error {
+  constructor(message: string, public readonly unauthorized = false) {
+    super(message);
+    this.name = 'InstantBroadcastError';
+  }
+}
+
+// IB pricing seen live (2026-12-07): utility ₹0.38, marketing ₹2.37 per template; session text is free
+// inside the 24-hour window but kept at the old estimate for campaign stats.
+const COST_PAISE = { utility: 38, authentication: 38, marketing: 237, text: 40 } as const;
+
+/** Meta template JSON (from get_my_meta_templets) → our template shape. */
+export function mapMetaTemplate(t: any): IbTemplate {
+  const comps: any[] = Array.isArray(t.components) ? t.components : [];
+  const bodyComp = comps.find((c) => c.type === 'BODY');
+  const header = comps.find((c) => c.type === 'HEADER');
+  const buttons = comps.filter((c) => c.type === 'BUTTONS').reduce((n, c) => n + (c.buttons?.length || 0), 0);
+  const body: string = bodyComp?.text || t.body || '';
+  let variables: string[] = Array.isArray(t.variables) ? t.variables : [];
+  if (bodyComp?.example?.body_text?.[0]) {
+    variables = bodyComp.example.body_text[0];
+  } else if (!variables.length) {
+    variables = Array.from(new Set((body.match(/\{\{(\w+)\}\}/g) || []).map((m) => m.replace(/[{}]/g, ''))));
+  }
+  const cat = String(t.category || 'utility').toLowerCase();
+  const rawStatus = String(t.status || 'pending').toLowerCase();
+  const fmt = String(header?.format || '').toLowerCase();
+  return {
+    name: t.name,
+    language: t.language || 'en',
+    category: (['marketing', 'utility', 'authentication'].includes(cat) ? cat : 'utility') as IbTemplate['category'],
+    body,
+    variables,
+    status: rawStatus === 'approved' ? 'approved' : rawStatus === 'rejected' ? 'rejected' : 'pending',
+    headerType: (['text', 'image', 'video', 'document'].includes(fmt) ? fmt : 'none') as IbTemplate['headerType'],
+    buttonCount: buttons,
+  };
 }
 
 export class InstantBroadcastAdapter {
@@ -44,6 +104,27 @@ export class InstantBroadcastAdapter {
     return true;
   }
 
+  /** GET a dashboard route (templates, chats, profile) with the `ibit_` integration token. */
+  private async getWithIntegrationToken(path: string, integrationToken: string): Promise<any> {
+    // The token rides in the query as IB requires; the URL is never logged (it would leak the token)
+    const response = await fetch(`${this.baseUrl}${path}?token=${encodeURIComponent(integrationToken)}`, {
+      headers: { Authorization: `Bearer ${integrationToken}`, Accept: 'application/json' },
+    });
+    const contentType = response.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      throw new InstantBroadcastError(`Instant Broadcast returned ${response.status} ${contentType || 'non-JSON'} for ${path}`);
+    }
+    const data: any = await response.json();
+    // IB answers a refused token with HTTP 200 { success: 0, logout: true }
+    if (!data?.success || data?.logout) {
+      throw new InstantBroadcastError(
+        `Instant Broadcast refused the integration token (${data?.msg || data?.message || 'no reason given'})`,
+        true
+      );
+    }
+    return data;
+  }
+
   /**
    * Sends a message through Instant Broadcast Conversational / Template API.
    */
@@ -58,16 +139,17 @@ export class InstantBroadcastAdapter {
     );
 
     const mockId = `ib_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-    const costPaise = options.kind === 'template' || tmpl ? 80 : 40;
+    const cat = String(options.templateCategory || 'utility').toLowerCase() as keyof typeof COST_PAISE;
+    const costPaise = tmpl ? COST_PAISE[cat] ?? COST_PAISE.utility : COST_PAISE.text;
 
     // When configured with a real API token and live network, we make the live Instant Broadcast call:
-    if (token && token !== 'mock-aisensy-key' && token !== 'key' && !token.startsWith('mock')) {
+    if (!isMockToken(token)) {
       try {
         const cleanPhone = targetPhone.replace(/\D/g, '');
         let response: Response;
 
         if (tmpl) {
-          response = await fetch(`${this.baseUrl}/api/v1/send_templet?token=${encodeURIComponent(token)}`, {
+          response = await fetch(`${this.baseUrl}/api/v1/send_templet?token=${encodeURIComponent(token!)}`, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -78,10 +160,14 @@ export class InstantBroadcastAdapter {
               token,
               templetName: tmpl,
               exampleArr: options.variables || options.templateParams || [],
+              // Header media for image/video/document templates; without it IB sends its default media
+              ...(options.mediaUrl ? { mediaUri: options.mediaUrl } : {}),
+              // IB's default (true) switches off every IB chatbot for this customer on each send
+              should_disable: env.IB_DISABLE_CHATBOTS_ON_TEMPLATE,
             }),
           });
         } else {
-          response = await fetch(`${this.baseUrl}/api/v1/send-message?token=${encodeURIComponent(token)}`, {
+          response = await fetch(`${this.baseUrl}/api/v1/send-message?token=${encodeURIComponent(token!)}`, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -112,9 +198,12 @@ export class InstantBroadcastAdapter {
             lowBalance: Boolean(resData.lowBalance),
           };
         }
-        const error = resData.message || `Instant Broadcast returned HTTP ${response.status}`;
+        const windowClosed = resData.error === 'CUSTOMER_SERVICE_WINDOW_CLOSED';
+        const error = windowClosed
+          ? 'The 24-hour reply window is closed: the customer has not written in the last 24 hours. Send an approved template instead.'
+          : resData.message || `Instant Broadcast returned HTTP ${response.status}`;
         logger.warn({ status: response.status, error, meta: resData.metaResponse?.error }, 'Instant Broadcast rejected the message');
-        return { success: false, status: 'failed', error };
+        return { success: false, status: 'failed', error, ...(windowClosed ? { errorCode: 'WINDOW_CLOSED' as const } : {}) };
       } catch (networkErr: any) {
         logger.warn({ err: networkErr.message }, 'Instant Broadcast API request failed');
         return { success: false, status: 'failed', error: `Instant Broadcast unreachable: ${networkErr.message}` };
@@ -133,102 +222,83 @@ export class InstantBroadcastAdapter {
   }
 
   /**
-   * Verifies that live Instant Broadcast credentials can authenticate against the API.
+   * Checks the API key without sending anything: a template send with a name that can't exist.
+   * A valid key gets `Template "…" not found under WABA <id>` (no charge); a bad one gets
+   * `Invalid API keys found`. (The dashboard routes answer HTTP 200 for any token, so they prove nothing.)
    */
-  async verifyConnection(userToken?: string, uid?: string): Promise<{ verified: boolean; unauthorized?: boolean; error?: string }> {
-    if (!userToken || userToken === 'mock-aisensy-key' || userToken === 'key' || userToken.startsWith('mock')) {
-      return { verified: true };
-    }
+  async verifyConnection(
+    apiKey?: string,
+    _uid?: string
+  ): Promise<{ verified: boolean; unauthorized?: boolean; error?: string; wabaId?: string }> {
+    if (isMockToken(apiKey)) return { verified: true };
     try {
-      const url = `${this.baseUrl}/api/user/get_my_meta_templets?token=${encodeURIComponent(userToken)}`;
-      const response = await fetch(url, {
-        headers: {
-          Authorization: `Bearer ${userToken}`,
-          Accept: 'application/json',
-          ...(uid ? { 'X-Account-UID': uid } : {}),
-        },
+      const response = await fetch(`${this.baseUrl}/api/v1/send_templet?token=${encodeURIComponent(apiKey!)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+        body: JSON.stringify({ sendTo: '10', token: apiKey, templetName: '__glox_key_check__', exampleArr: [] }),
       });
-      if (response.status === 401 || response.status === 403) {
-        return { verified: false, unauthorized: true, error: `Instant Broadcast rejected credentials (HTTP ${response.status})` };
-      }
       const contentType = response.headers.get('content-type') || '';
-      if (!response.ok || !contentType.includes('application/json')) {
+      if (!contentType.includes('application/json')) {
         return { verified: false, error: `Unexpected response from Instant Broadcast (${response.status} ${contentType || 'unknown'})` };
       }
-      return { verified: true };
+      const data: any = await response.json();
+      const msg = String(data?.message || data?.msg || '');
+      const waba = msg.match(/not found under WABA (\d+)/);
+      if (waba) return { verified: true, wabaId: waba[1] };
+      if (response.status === 401 || response.status === 403 || /invalid api key|api keys not found/i.test(msg)) {
+        return { verified: false, unauthorized: true, error: 'Instant Broadcast rejected the API key' };
+      }
+      return { verified: false, error: msg || `Unexpected answer from Instant Broadcast (HTTP ${response.status})` };
     } catch (err: any) {
       return { verified: false, error: err.message || 'Instant Broadcast connection check failed' };
     }
   }
 
   /**
-   * Sync approved templates from Instant Broadcast for a user account / UID.
+   * Checks an `ibit_` integration token and that it belongs to the expected account (uid),
+   * so a token pasted from another salon's account is refused.
    */
-  async syncTemplates(userToken?: string, uid?: string): Promise<any[]> {
+  async verifyIntegrationToken(
+    integrationToken: string,
+    uid?: string
+  ): Promise<{ verified: boolean; unauthorized?: boolean; error?: string; uid?: string }> {
+    try {
+      const data = await this.getWithIntegrationToken('/api/user/get_me', integrationToken);
+      const tokenUid = data?.data?.uid;
+      if (uid && tokenUid && tokenUid !== uid) {
+        return { verified: false, unauthorized: true, uid: tokenUid, error: 'This integration token belongs to a different Instant Broadcast account (uid mismatch)' };
+      }
+      return { verified: true, uid: tokenUid };
+    } catch (err: any) {
+      return { verified: false, unauthorized: Boolean(err.unauthorized), error: err.message };
+    }
+  }
+
+  /**
+   * The account's chat list (newest message of each chat, with its route and tick). Used to poll
+   * for incoming messages and ticks while the live socket is refused.
+   */
+  async fetchChats(integrationToken: string): Promise<any[]> {
+    const data = await this.getWithIntegrationToken('/api/inbox/get_chats', integrationToken);
+    return Array.isArray(data.data) ? data.data : [];
+  }
+
+  /**
+   * Meta-approved templates of the account. Needs the `ibit_` integration token: IB has no
+   * template list for the API key. Throws when IB refuses, instead of returning an empty list.
+   */
+  async syncTemplates(apiKey?: string, uid?: string, integrationToken?: string): Promise<IbTemplate[]> {
     logger.info({ uid }, 'Syncing WhatsApp templates from Instant Broadcast');
 
-    if (userToken && userToken !== 'mock-aisensy-key' && userToken !== 'key' && !userToken.startsWith('mock')) {
-      const candidateUrls = [
-        `${this.baseUrl}/api/user/get_my_meta_templets?token=${encodeURIComponent(userToken)}`,
-        `${this.baseUrl}/api/templet/get_templets?token=${encodeURIComponent(userToken)}`,
-        `${this.baseUrl}/api/v1/templates?token=${encodeURIComponent(userToken)}`,
-      ];
-      for (const url of candidateUrls) {
-        try {
-          const response = await fetch(url, {
-            headers: {
-              Authorization: `Bearer ${userToken}`,
-              Accept: 'application/json',
-              ...(uid ? { 'X-Account-UID': uid } : {}),
-            },
-          });
-          const contentType = response.headers.get('content-type') || '';
-          if (!contentType.includes('application/json')) {
-            logger.warn({ url, status: response.status, contentType }, 'Instant Broadcast template endpoint returned non-JSON (HTML/login)');
-            continue;
-          }
-          if (response.ok) {
-            const data: any = await response.json();
-            const list = Array.isArray(data) ? data : data.templates || data.data;
-            if (Array.isArray(list) && list.length > 0) {
-              return list.map((t: any) => {
-                let body = t.body || '';
-                let variables: string[] = Array.isArray(t.variables) ? t.variables : [];
-                if (Array.isArray(t.components)) {
-                  const bodyComp = t.components.find((c: any) => c.type === 'BODY');
-                  if (bodyComp?.text) {
-                    body = bodyComp.text;
-                  }
-                  if (bodyComp?.example?.body_text?.[0]) {
-                    variables = bodyComp.example.body_text[0];
-                  } else {
-                    const matches = body.match(/\{\{(\d+)\}\}/g);
-                    if (matches) {
-                      variables = matches.map((m: string) => m.replace(/[\{\}]/g, ''));
-                    }
-                  }
-                }
-                const cat = (t.category || 'utility').toLowerCase();
-                const category = ['marketing', 'utility', 'authentication'].includes(cat) ? cat : 'utility';
-                const rawStatus = (t.status || 'pending').toLowerCase();
-                const status = rawStatus === 'approved' ? 'approved' : rawStatus === 'rejected' ? 'rejected' : 'pending';
-                return {
-                  name: t.name,
-                  language: t.language || 'en',
-                  category,
-                  body,
-                  variables,
-                  status,
-                };
-              });
-            }
-          }
-          logger.warn({ url, status: response.status }, 'Instant Broadcast did not return a template list');
-        } catch (err: any) {
-          logger.warn({ url, err: err.message }, 'Failed to fetch templates from live Instant Broadcast endpoint');
-        }
-      }
-      return [];
+    if (integrationToken) {
+      const data = await this.getWithIntegrationToken('/api/user/get_my_meta_templets', integrationToken);
+      return (Array.isArray(data.data) ? data.data : []).filter((t: any) => t?.name).map(mapMetaTemplate);
+    }
+
+    if (!isMockToken(apiKey)) {
+      throw new InstantBroadcastError(
+        'Template sync needs the Instant Broadcast integration token (ibit_…). Ask the Super Admin to add it to this number.'
+      );
     }
 
     // Standard baseline templates
@@ -240,6 +310,8 @@ export class InstantBroadcastAdapter {
         body: 'Hello {{1}}, your appointment at {{2}} is confirmed for {{3}} at {{4}}.',
         variables: ['name', 'branch', 'date', 'time'],
         status: 'approved',
+        headerType: 'none',
+        buttonCount: 0,
       },
       {
         name: 'bill_receipt',
@@ -248,6 +320,8 @@ export class InstantBroadcastAdapter {
         body: 'Dear {{1}}, thank you for visiting {{2}}. Here is your bill: {{3}}',
         variables: ['name', 'branch', 'pdf_url'],
         status: 'approved',
+        headerType: 'none',
+        buttonCount: 0,
       },
       {
         name: 'birthday_offer',
@@ -256,6 +330,8 @@ export class InstantBroadcastAdapter {
         body: 'Happy Birthday {{1}}! Enjoy 20% off at {{2}} this month. Code: {{3}}',
         variables: ['name', 'branch', 'code'],
         status: 'approved',
+        headerType: 'none',
+        buttonCount: 0,
       },
       {
         name: 'rebooking_nudge',
@@ -264,6 +340,8 @@ export class InstantBroadcastAdapter {
         body: 'Hi {{1}}, it is time for your {{2}} at {{3}}! Book your slot today: {{4}}',
         variables: ['name', 'service', 'branch', 'link'],
         status: 'approved',
+        headerType: 'none',
+        buttonCount: 0,
       },
       {
         name: 'post_service_feedback',
@@ -272,6 +350,8 @@ export class InstantBroadcastAdapter {
         body: 'Hi {{1}}, how was your service at {{2}} today? Please reply with a rating from 1 to 5.',
         variables: ['name', 'branch'],
         status: 'approved',
+        headerType: 'none',
+        buttonCount: 0,
       },
       {
         name: 'review_push',
@@ -280,6 +360,8 @@ export class InstantBroadcastAdapter {
         body: 'Thank you for your rating {{1}}! Please take a moment to leave us a Google review: {{2}}',
         variables: ['name', 'review_url'],
         status: 'approved',
+        headerType: 'none',
+        buttonCount: 0,
       },
       {
         name: 'day_end_report',
@@ -288,6 +370,8 @@ export class InstantBroadcastAdapter {
         body: 'Day-end summary for {{1}} on {{2}} ({{3}}): Net ₹{{4}}, Cash ₹{{5}}, UPI ₹{{6}}, Bills {{7}}.',
         variables: ['branch', 'date', 'status', 'net_sales', 'cash', 'upi', 'bills'],
         status: 'approved',
+        headerType: 'none',
+        buttonCount: 0,
       },
     ];
   }
@@ -300,8 +384,8 @@ export async function sendInstantBroadcastMessage(options: SendMessageOptions): 
   return instantBroadcastAdapter.sendMessage(options);
 }
 
-export async function fetchInstantBroadcastTemplates(userToken?: string, uid?: string): Promise<any[]> {
-  return instantBroadcastAdapter.syncTemplates(userToken, uid);
+export async function fetchInstantBroadcastTemplates(apiKey?: string, uid?: string, integrationToken?: string): Promise<IbTemplate[]> {
+  return instantBroadcastAdapter.syncTemplates(apiKey, uid, integrationToken);
 }
 
 // Aliases for seamless migration from AiSensy

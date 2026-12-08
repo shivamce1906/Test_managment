@@ -58,12 +58,38 @@ export async function configureWaNumber(
   }
 
   const phone = normalizePhone(input.phone);
-  const rawToken = input.userToken || input.apiKey || '';
-  const uid = input.uid || input.projectId || '';
+
+  // Re-saving a number may carry only what changes (e.g. just the integration token): anything not
+  // sent is kept from the stored number rather than wiped.
+  const existing = await WaNumber.findOne({ businessId, phone }).setOptions({ skipTenantScope: true });
+  const stored = (enc?: string) => {
+    try {
+      return enc ? decrypt(enc) : '';
+    } catch {
+      return '';
+    }
+  };
+  const rawToken =
+    input.userToken || input.apiKey || stored(existing?.instantBroadcast?.userTokenEnc || existing?.aisensy?.apiKeyEnc);
+  const integrationToken = input.integrationToken || stored(existing?.instantBroadcast?.integrationTokenEnc);
+  let uid = input.uid || input.projectId || existing?.instantBroadcast?.uid || existing?.aisensy?.projectId || '';
 
   const connectionCheck = await instantBroadcastAdapter.verifyConnection(rawToken, uid);
   if (connectionCheck.unauthorized) {
-    throw new AppError(422, ErrorCode.WA_NOT_CONFIGURED, connectionCheck.error || 'WhatsApp provider rejected these credentials');
+    throw new AppError(422, ErrorCode.WA_NOT_CONFIGURED, connectionCheck.error || 'WhatsApp provider rejected these credentials', {
+      fields: { apiKey: connectionCheck.error || 'Rejected by Instant Broadcast' },
+    });
+  }
+
+  // A new integration token must be live and belong to this account (its uid must match)
+  if (input.integrationToken) {
+    const tokenCheck = await instantBroadcastAdapter.verifyIntegrationToken(input.integrationToken, uid || undefined);
+    if (!tokenCheck.verified) {
+      throw new AppError(422, ErrorCode.WA_NOT_CONFIGURED, tokenCheck.error || 'Instant Broadcast rejected the integration token', {
+        fields: { integrationToken: tokenCheck.error || 'Rejected by Instant Broadcast' },
+      });
+    }
+    uid = uid || tokenCheck.uid || '';
   }
 
   const tokenEnc = encrypt(rawToken);
@@ -83,14 +109,7 @@ export async function configureWaNumber(
   }
 
   // Keep the current webhook secret unless a new one is given; generate one for new numbers and weak old ones
-  const existing = await WaNumber.findOne({ businessId, phone }).setOptions({ skipTenantScope: true });
-  let currentSecret: string | undefined;
-  try {
-    const enc = existing?.instantBroadcast?.webhookSecretEnc || existing?.aisensy?.webhookSecretEnc;
-    currentSecret = enc ? decrypt(enc) : undefined;
-  } catch {
-    currentSecret = undefined;
-  }
+  const currentSecret = stored(existing?.instantBroadcast?.webhookSecretEnc || existing?.aisensy?.webhookSecretEnc) || undefined;
   const webhookSecret =
     input.webhookSecret ||
     (currentSecret && !WEAK_WEBHOOK_SECRETS.includes(currentSecret) ? currentSecret : crypto.randomBytes(24).toString('hex'));
@@ -107,13 +126,17 @@ export async function configureWaNumber(
         userTokenEnc: tokenEnc,
         apiKeyEnc: tokenEnc,
         webhookSecretEnc,
+        ...(integrationToken ? { integrationTokenEnc: encrypt(integrationToken) } : {}),
+        wabaId: connectionCheck.wabaId || existing?.instantBroadcast?.wabaId,
       },
       aisensy: {
         apiKeyEnc: tokenEnc,
         projectId: uid,
         webhookSecretEnc,
       },
-      branchIds: input.branchIds ? input.branchIds.map((id) => new Types.ObjectId(id)) : [],
+      branchIds: input.branchIds
+        ? input.branchIds.map((id) => new Types.ObjectId(id))
+        : existing?.branchIds || [],
       status: 'active',
       lowBalance: false,
       createdBy: ctx.userId,
@@ -130,10 +153,10 @@ export async function configureWaNumber(
     action: 'wa_number.configured',
     targetType: 'waNumber',
     targetId: waNum._id,
-    meta: { phone, uid },
+    meta: { phone, uid, integrationToken: Boolean(integrationToken), wabaId: connectionCheck.wabaId },
   });
 
-  // Automatically connect Instant Broadcast socket engine
+  // Automatically connect Instant Broadcast socket engine (and chat polling when the token is there)
   if (uid && rawToken) {
     try {
       instantBroadcastSocket.connectAccount({
@@ -141,27 +164,43 @@ export async function configureWaNumber(
         userToken: rawToken,
         businessId: businessId.toString(),
         numberId: waNum._id.toString(),
+        integrationToken: integrationToken || undefined,
       });
     } catch { }
   }
 
-  // Automatically fetch & sync templates (a Super Admin call carries the target business, not its own)
-  await syncWaTemplates({ ...ctx, businessId: businessId.toString() }, waNum._id);
+  // Fetch & sync templates (a Super Admin call carries the target business, not its own). A failed
+  // sync doesn't undo the save, but its reason is returned instead of being hidden.
+  let templateSync: { ok: boolean; count: number; error?: string };
+  try {
+    const synced = await syncWaTemplates({ ...ctx, businessId: businessId.toString() }, waNum._id);
+    templateSync = { ok: true, count: synced.length };
+  } catch (err: any) {
+    templateSync = { ok: false, count: 0, error: err.message };
+  }
 
   // Shown to the Super Admin so they can paste it into the provider's webhook settings
+  const { instantBroadcast: ib, aisensy: _aisensy, ...rest } = waNum.toObject() as any;
   return {
-    ...waNum.toObject(),
+    ...rest,
+    instantBroadcast: { uid: ib?.uid, wabaId: ib?.wabaId, liveStatus: ib?.liveStatus },
+    hasIntegrationToken: Boolean(ib?.integrationTokenEnc),
     webhookUrl: `/webhooks/instantbroadcast/${uid || waNum._id}?secret=${webhookSecret}`,
     connectionCheck,
+    templateSync,
   };
 }
 
-export async function getWaNumbers(ctx: RequestContext) {
-  if (!ctx.businessId) {
+export async function getWaNumbers(ctx: RequestContext, businessIdOverride?: string) {
+  const businessId = businessIdOverride || ctx.businessId;
+  if (!businessId) {
     throw new AppError(400, ErrorCode.TENANT_SCOPE_MISSING, 'Business context missing');
   }
 
-  const numbers = await WaNumber.find({ businessId: ctx.businessId });
+  // A Super Admin reads another business's numbers: platform calls carry no tenant scope of their own
+  const numbers = await WaNumber.find({ businessId: toObjectId(businessId) }).setOptions(
+    businessIdOverride ? { skipTenantScope: true } : {}
+  );
   return numbers.map((n) => ({
     _id: n._id,
     phone: n.phone,
@@ -169,10 +208,29 @@ export async function getWaNumbers(ctx: RequestContext) {
     projectId: n.instantBroadcast?.uid || n.aisensy?.projectId,
     provider: n.provider || 'instant_broadcast',
     status: n.status,
+    hasIntegrationToken: Boolean(n.instantBroadcast?.integrationTokenEnc),
+    wabaId: n.instantBroadcast?.wabaId,
+    liveStatus: n.instantBroadcast?.liveStatus,
     lowBalance: n.lowBalance,
     branchIds: n.branchIds,
     createdAt: n.createdAt,
   }));
+}
+
+/** The decrypted Instant Broadcast credentials of a number: API key (sending), uid, `ibit_` token (reading). */
+export function ibCredentials(waNum: any): { apiKey: string; uid?: string; integrationToken?: string } {
+  const dec = (enc?: string) => {
+    try {
+      return enc ? decrypt(enc) : '';
+    } catch {
+      return '';
+    }
+  };
+  return {
+    apiKey: dec(waNum?.instantBroadcast?.userTokenEnc || waNum?.aisensy?.apiKeyEnc),
+    uid: waNum?.instantBroadcast?.uid || waNum?.aisensy?.projectId,
+    integrationToken: dec(waNum?.instantBroadcast?.integrationTokenEnc) || undefined,
+  };
 }
 
 export async function syncWaTemplates(
@@ -188,10 +246,13 @@ export async function syncWaTemplates(
     throw new AppError(404, ErrorCode.RESOURCE_NOT_FOUND, 'WhatsApp number not found');
   }
 
-  const tokenEnc = waNum.instantBroadcast?.userTokenEnc || waNum.aisensy?.apiKeyEnc;
-  const token = tokenEnc ? decrypt(tokenEnc) : '';
-  const uid = waNum.instantBroadcast?.uid || waNum.aisensy?.projectId;
-  const externalTemplates = await fetchInstantBroadcastTemplates(token, uid);
+  const { apiKey, uid, integrationToken } = ibCredentials(waNum);
+  let externalTemplates: Awaited<ReturnType<typeof fetchInstantBroadcastTemplates>>;
+  try {
+    externalTemplates = await fetchInstantBroadcastTemplates(apiKey, uid, integrationToken);
+  } catch (err: any) {
+    throw new AppError(422, ErrorCode.WA_NOT_CONFIGURED, err.message || 'Could not read templates from Instant Broadcast');
+  }
 
   const synced = [];
   for (const t of externalTemplates) {
@@ -209,7 +270,9 @@ export async function syncWaTemplates(
         category: t.category || 'utility',
         body: t.body,
         variables: t.variables || [],
-        status: t.status === 'approved' || t.status === 'APPROVED' ? 'approved' : 'pending',
+        status: t.status === 'approved' || t.status === 'rejected' ? t.status : 'pending',
+        headerType: t.headerType || 'none',
+        buttonCount: t.buttonCount || 0,
         syncedAt: new Date(),
         createdBy: ctx.userId,
         updatedBy: ctx.userId,
@@ -361,12 +424,14 @@ export async function sendMessage(
   const uid = waNum.instantBroadcast?.uid || waNum.aisensy?.projectId;
 
   let templateName: string | undefined;
+  let templateCategory: string | undefined;
   if (input.templateId) {
     const tmpl = await WaTemplate.findOne({ _id: input.templateId, businessId: ctx.businessId });
     if (!tmpl || tmpl.status !== 'approved') {
       throw new AppError(422, ErrorCode.TEMPLATE_NOT_APPROVED, 'Template not found or not approved');
     }
     templateName = tmpl.name;
+    templateCategory = tmpl.category;
   }
 
   // Handle scheduled message dispatch (optimistic delayed queue)
@@ -420,6 +485,7 @@ export async function sendMessage(
     userToken: token,
     uid,
     templateName,
+    templateCategory,
     campaignName: templateName,
     destination: conv.phone,
     userName: 'Customer',
@@ -597,13 +663,14 @@ export async function reconnectAllWaNumbers(): Promise<number> {
   let connected = 0;
   for (const n of numbers) {
     try {
-      const token = n.instantBroadcast?.userTokenEnc ? decrypt(n.instantBroadcast.userTokenEnc) : '';
+      const { apiKey: token, integrationToken } = ibCredentials(n);
       if (!token) continue;
       instantBroadcastSocket.connectAccount({
         uid: n.instantBroadcast!.uid,
         userToken: token,
         businessId: n.businessId.toString(),
         numberId: n._id.toString(),
+        ...(integrationToken ? { integrationToken } : {}),
       });
       connected++;
     } catch (err: any) {

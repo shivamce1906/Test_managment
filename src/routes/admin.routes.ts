@@ -57,6 +57,7 @@ adminRouter.post(
 
 // 3. WhatsApp Configuration for Tenant
 adminRouter.post('/businesses/:id/wa-config', validate({ params: idParamSchema, body: configureWaNumberSchema }), AdminController.configureWaConfig);
+adminRouter.get('/businesses/:id/wa-config', validate({ params: idParamSchema }), AdminController.getWaConfig);
 
 // 4. Data Migration Import Jobs
 adminRouter.post('/businesses/:id/import-jobs', validate({ params: idParamSchema, body: createImportJobSchema }), AdminController.createImportJob);

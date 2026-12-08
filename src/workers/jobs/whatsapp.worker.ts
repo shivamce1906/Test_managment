@@ -154,6 +154,7 @@ export function createWhatsAppWorker(): Worker {
 
       try {
         let templateName: string | undefined;
+        let templateCategory: string | undefined;
         if (message.templateId) {
           const tpl = await WaTemplate.findOne({ _id: message.templateId, businessId: message.businessId });
           // WhatsApp refuses templates that are not approved: fail it now with a clear reason
@@ -165,6 +166,7 @@ export function createWhatsAppWorker(): Worker {
             return;
           }
           templateName = tpl.name;
+          templateCategory = tpl.category;
         }
 
         const response = await sendInstantBroadcastMessage({
@@ -175,6 +177,7 @@ export function createWhatsAppWorker(): Worker {
           kind: message.kind,
           text: message.text,
           templateName,
+          templateCategory,
           variables: message.variables,
           mediaUrl: message.mediaKey ? `https://storage.glox.io/${message.mediaKey}` : undefined,
         });
@@ -513,7 +516,9 @@ export function createTemplateSyncWorker(): Worker {
       const tokenEnc = numberDoc.instantBroadcast?.userTokenEnc || numberDoc.aisensy?.apiKeyEnc;
       const apiKey = tokenEnc ? decrypt(tokenEnc) : '';
       const uid = numberDoc.instantBroadcast?.uid || numberDoc.aisensy?.projectId;
-      const templates = await fetchInstantBroadcastTemplates(apiKey, uid);
+      const ibitEnc = numberDoc.instantBroadcast?.integrationTokenEnc;
+      // Template lists need the ibit_ integration token; without it this throws and the job fails visibly
+      const templates = await fetchInstantBroadcastTemplates(apiKey, uid, ibitEnc ? decrypt(ibitEnc) : undefined);
 
       for (const tpl of templates) {
         await WaTemplate.findOneAndUpdate(
@@ -527,6 +532,8 @@ export function createTemplateSyncWorker(): Worker {
             status: tpl.status || 'approved',
             body: tpl.body || '',
             variables: tpl.variables || [],
+            headerType: tpl.headerType || 'none',
+            buttonCount: tpl.buttonCount || 0,
             syncedAt: new Date(),
           },
           { upsert: true }

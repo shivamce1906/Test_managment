@@ -652,3 +652,119 @@ describe('Instant Broadcast update_chat_list (real payload shape, captured 2026-
     expect((await WaConversation.findOne({ businessId: w.business._id, _id: conv!._id }))!.unread).toBe(2);
   });
 });
+
+describe('Instant Broadcast integration token (ibit_): templates and credential checks', () => {
+  useTestDb();
+  let w: World;
+  const realFetch = global.fetch;
+  const json = (body: any, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+  // Answers like the live IB API (2026-12-07): send_templet with an unknown name proves the API key;
+  // dashboard routes need the ibit_ token and answer 200 { success: 0, logout } to anything else.
+  const ibApi = (opts: { uid?: string; badKey?: boolean } = {}) =>
+    jest.fn(async (url: string, init?: any) => {
+      const u = String(url);
+      const ibit = u.includes('token=ibit_good');
+      if (u.includes('/api/v1/send_templet') && JSON.parse(init.body).templetName === '__glox_key_check__') {
+        return opts.badKey ? json({ success: false, message: 'Invalid API keys found' }, 401)
+          : json({ success: false, message: 'Template "__glox_key_check__" not found under WABA 1435071651924030' });
+      }
+      if (!ibit) return json({ success: 0, msg: 'Your session has expired. Please log in again.', logout: true });
+      if (u.includes('/api/user/get_me')) return json({ success: true, data: { uid: opts.uid || 'ib-uid-live' } });
+      if (u.includes('/api/user/get_my_meta_templets')) {
+        return json({ success: true, data: [
+          { name: 'appointment_confirmed_short_format', status: 'APPROVED', category: 'UTILITY', language: 'en_US',
+            components: [{ type: 'BODY', text: 'Your appointment {{1}} has been CONFIRMED\n{{2}}\n{{3}}' }, { type: 'BUTTONS', buttons: [{ type: 'URL' }] }] },
+          { name: 'instant_image_template', status: 'APPROVED', category: 'MARKETING', language: 'en_US',
+            components: [{ type: 'HEADER', format: 'IMAGE' }, { type: 'BODY', text: 'Hi {{1}}' }] },
+          { name: 'old_rejected', status: 'REJECTED', category: 'UTILITY', language: 'en', components: [{ type: 'BODY', text: 'x' }] },
+        ] });
+      }
+      return json({ success: false, msg: 'Route not found' }, 404);
+    }) as any;
+
+  beforeEach(async () => {
+    w = await seedWorld({ gst: false });
+    jest.spyOn(instantBroadcastSocket, 'connectAccount').mockImplementation(() => ({}) as any);
+  });
+  afterEach(() => {
+    global.fetch = realFetch;
+    jest.restoreAllMocks();
+  });
+
+  const cfg = { phone: '+919933336004', uid: 'ib-uid-live', userToken: 'live-api-key' };
+
+  it('Super Admin adds the ibit_ token: templates are synced with header type, and the token can be added later on its own', async () => {
+    global.fetch = ibApi();
+    const admin = as(platformToken(await createPlatformAdmin()));
+
+    // Without the token: saved, but the sync says why it got nothing (no silent empty list)
+    const first = await admin.post(`/admin/businesses/${w.business._id}/wa-config`, cfg);
+    expect(first.status).toBe(200);
+    expect(first.body.templateSync).toMatchObject({ ok: false, count: 0, error: expect.stringMatching(/integration token/) });
+    expect(first.body.instantBroadcast).toEqual({ uid: 'ib-uid-live', wabaId: '1435071651924030' });
+    expect(JSON.stringify(first.body)).not.toMatch(/Enc"/);
+
+    // Only phone + token: the API key, uid and branches stay
+    const second = await admin.post(`/admin/businesses/${w.business._id}/wa-config`, { phone: cfg.phone, integrationToken: 'ibit_good' });
+    expect(second.status).toBe(200);
+    expect(second.body).toMatchObject({ hasIntegrationToken: true, templateSync: { ok: true, count: 3 } });
+    const n = await WaNumber.findOne({ businessId: w.business._id, phone: cfg.phone });
+    expect(n!.instantBroadcast!.uid).toBe('ib-uid-live');
+    expect(n!.instantBroadcast!.integrationTokenEnc).toBeTruthy();
+
+    const tpl = await WaTemplate.findOne({ businessId: w.business._id, name: 'instant_image_template' });
+    expect(tpl).toMatchObject({ status: 'approved', category: 'marketing', headerType: 'image', variables: ['1'] });
+    expect(await WaTemplate.findOne({ businessId: w.business._id, name: 'appointment_confirmed_short_format' })).toMatchObject({ buttonCount: 1, variables: ['1', '2', '3'] });
+    expect((await WaTemplate.findOne({ businessId: w.business._id, name: 'old_rejected' }))!.status).toBe('rejected');
+
+    const list = await admin.get(`/admin/businesses/${w.business._id}/wa-config`);
+    expect(list.status).toBe(200);
+    expect(list.body[0]).toMatchObject({ phone: cfg.phone, hasIntegrationToken: true, wabaId: '1435071651924030' });
+  });
+
+  it('refuses a bad API key, a refused token, and a token of another account', async () => {
+    const admin = as(platformToken(await createPlatformAdmin()));
+    global.fetch = ibApi({ badKey: true });
+    const bad = await admin.post(`/admin/businesses/${w.business._id}/wa-config`, cfg);
+    expect(bad.status).toBe(422);
+    expect(bad.body.error.fields).toHaveProperty('apiKey');
+
+    global.fetch = ibApi();
+    const refused = await admin.post(`/admin/businesses/${w.business._id}/wa-config`, { ...cfg, integrationToken: 'ibit_expired' });
+    expect(refused.status).toBe(422);
+    expect(refused.body.error.fields).toHaveProperty('integrationToken');
+
+    global.fetch = ibApi({ uid: 'someone-else' });
+    const other = await admin.post(`/admin/businesses/${w.business._id}/wa-config`, { ...cfg, integrationToken: 'ibit_good' });
+    expect(other.status).toBe(422);
+    expect(other.body.error.message).toMatch(/different Instant Broadcast account/);
+    expect(await WaNumber.countDocuments({ businessId: w.business._id, phone: cfg.phone })).toBe(0);
+  });
+
+  it('the owner sync reports a missing token as an error instead of an empty list', async () => {
+    global.fetch = ibApi();
+    const { number } = await waSetup(w);
+    await WaNumber.updateOne({ _id: number._id, businessId: w.business._id }, { 'instantBroadcast.userTokenEnc': encryptData('live-api-key') });
+    const res = await as(w.tokens.owner).post('/whatsapp/templates/sync', { numberId: number._id.toString() });
+    expect(res.status).toBe(422);
+    expect(res.body.error.message).toMatch(/integration token/);
+  });
+
+  it('a template send carries the header media and the chatbot flag; a closed window gets a clear reason', async () => {
+    const { instantBroadcastAdapter } = await import('../../src/integrations/instantbroadcast/instantbroadcast.adapter');
+    const calls: any[] = [];
+    global.fetch = jest.fn(async (_u: string, init: any) => {
+      calls.push(JSON.parse(init.body));
+      return calls.length === 1
+        ? json({ success: true, messageId: 'wamid.T1' })
+        : json({ success: false, error: 'CUSTOMER_SERVICE_WINDOW_CLOSED', message: 'Message failed: ...' }, 400);
+    }) as any;
+    const sent = await instantBroadcastAdapter.sendMessage({ apiKey: 'live-api-key', phone: '+919811100000', templateName: 'instant_image_template', templateCategory: 'marketing', variables: ['Asha'], mediaUrl: 'https://cdn.example/x.png' });
+    expect(sent).toMatchObject({ success: true, costPaise: 237 });
+    expect(calls[0]).toMatchObject({ templetName: 'instant_image_template', mediaUri: 'https://cdn.example/x.png', should_disable: false, exampleArr: ['Asha'] });
+
+    const text = await instantBroadcastAdapter.sendMessage({ apiKey: 'live-api-key', phone: '+919811100000', text: 'hi' });
+    expect(text).toMatchObject({ success: false, errorCode: 'WINDOW_CLOSED', error: expect.stringMatching(/24-hour reply window is closed/) });
+  });
+});

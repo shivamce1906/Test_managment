@@ -11,6 +11,9 @@ export interface IWaTemplate extends Document {
   body: string;
   variables: string[];
   status: 'approved' | 'pending' | 'rejected';
+  /** Template header: image/video/document ones need a media URL when sent. */
+  headerType?: 'none' | 'text' | 'image' | 'video' | 'document';
+  buttonCount?: number;
   syncedAt: Date;
   createdAt: Date;
   updatedAt: Date;
@@ -26,6 +29,8 @@ const waTemplateSchema = new Schema<IWaTemplate>(
     body: { type: String, required: true },
     variables: [{ type: String }],
     status: { type: String, enum: ['approved', 'pending', 'rejected'], default: 'pending', required: true },
+    headerType: { type: String, enum: ['none', 'text', 'image', 'video', 'document'], default: 'none' },
+    buttonCount: { type: Number, default: 0 },
     syncedAt: { type: Date, default: Date.now, required: true },
   },
   {

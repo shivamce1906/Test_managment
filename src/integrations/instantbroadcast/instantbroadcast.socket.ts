@@ -8,6 +8,22 @@ export interface InstantBroadcastSocketConfig {
   userToken: string;
   businessId: string;
   numberId: string;
+  /** `ibit_` token: when set, the chat list is polled so chats arrive even if the socket is refused. */
+  integrationToken?: string;
+}
+
+/** Records the live connection state on the number, for the admin and owner screens. */
+async function setLiveStatus(config: InstantBroadcastSocketConfig, liveStatus: 'connected' | 'revoked' | 'polling') {
+  try {
+    const { WaNumber } = await import('../../models');
+    await WaNumber.updateOne(
+      { _id: config.numberId, businessId: config.businessId },
+      { $set: { 'instantBroadcast.liveStatus': liveStatus, 'instantBroadcast.liveStatusAt': new Date() } }
+    ).setOptions({ skipTenantScope: true });
+  } catch (err: any) {
+    logger.warn({ err: err.message, uid: config.uid }, 'Could not record the WhatsApp live status');
+  }
+  emitToOwners(config.businessId, 'wa:live_status', { numberId: config.numberId, liveStatus });
 }
 
 /**
@@ -76,6 +92,9 @@ export async function ingestChatList(config: InstantBroadcastSocketConfig, data:
 
 class InstantBroadcastSocketManager {
   private sockets: Map<string, Socket> = new Map();
+  /** Chat-list pollers by uid, and the last message + tick seen per chat (so only changes are ingested). */
+  private pollers: Map<string, NodeJS.Timeout> = new Map();
+  private seen: Map<string, Map<string, string>> = new Map();
   /** What each open socket was built for: its handlers route events with this config. */
   private configs: Map<string, InstantBroadcastSocketConfig> = new Map();
   private wsUrl: string;
@@ -96,10 +115,12 @@ class InstantBroadcastSocketManager {
     const sameConfig =
       previous?.businessId === config.businessId &&
       previous?.numberId === config.numberId &&
-      previous?.userToken === config.userToken;
+      previous?.userToken === config.userToken &&
+      previous?.integrationToken === config.integrationToken;
     if (existing && existing.connected && sameConfig) {
       return existing;
     }
+    this.startPolling(config);
 
     if (existing) {
       existing.removeAllListeners();
@@ -141,6 +162,19 @@ class InstantBroadcastSocketManager {
         { uid: config.uid, socketId: socket.id, serverId: info?.id, info },
         'Connected to Instant Broadcast WebSocket engine'
       );
+      void setLiveStatus(config, 'connected');
+    });
+
+    // IB signs the session out (seen live 2026-12-07: { reason: 'session_revoked' } right after
+    // connecting with the API key). Reconnecting just repeats it, so stop and rely on polling.
+    socket.on('force_logout', (info: any) => {
+      logger.error(
+        { uid: config.uid, reason: info?.reason, polling: this.pollers.has(config.uid) },
+        'Instant Broadcast signed the live socket out; not reconnecting'
+      );
+      socket.io.reconnection(false);
+      socket.disconnect();
+      void setLiveStatus(config, this.pollers.has(config.uid) ? 'polling' : 'revoked');
     });
 
     // 2. Real-Time Chat Stream (Server -> Client)
@@ -233,6 +267,67 @@ class InstantBroadcastSocketManager {
   }
 
   /**
+   * Polls IB's chat list with the integration token and feeds new incoming messages and tick
+   * changes into the same path as the socket's `update_chat_list`. Only the newest message of
+   * each chat is visible, so a burst of messages between two polls keeps just the last one.
+   */
+  private startPolling(config: InstantBroadcastSocketConfig): void {
+    this.stopPolling(config.uid);
+    if (!config.integrationToken || env.IB_CHAT_POLL_MS <= 0 || env.NODE_ENV === 'test') return;
+
+    const seen = new Map<string, string>();
+    this.seen.set(config.uid, seen);
+    // Old chats replayed on the first poll are not news: only messages from the last 24 h are taken
+    const since = Date.now() / 1000 - 24 * 3600;
+    let busy = false;
+
+    const tick = async () => {
+      if (busy) return;
+      busy = true;
+      try {
+        const { instantBroadcastAdapter } = await import('./instantbroadcast.adapter');
+        const chats = await instantBroadcastAdapter.fetchChats(config.integrationToken!);
+        const changed = chats.filter((chat) => {
+          let last: any = chat?.last_message;
+          if (typeof last === 'string') {
+            try {
+              last = JSON.parse(last);
+            } catch {
+              return false;
+            }
+          }
+          const key = `${last?.metaChatId}|${last?.status}`;
+          const id = String(chat?.chat_id ?? chat?.id);
+          if (seen.get(id) === key) return false;
+          seen.set(id, key);
+          return Number(last?.timestamp) >= since;
+        });
+        if (changed.length) await ingestChatList(config, changed);
+      } catch (err: any) {
+        logger.warn({ uid: config.uid, err: err.message }, 'Instant Broadcast chat poll failed');
+        if (err.unauthorized) {
+          this.stopPolling(config.uid);
+          void setLiveStatus(config, 'revoked');
+        }
+      } finally {
+        busy = false;
+      }
+    };
+
+    void tick();
+    const timer = setInterval(tick, env.IB_CHAT_POLL_MS);
+    timer.unref?.();
+    this.pollers.set(config.uid, timer);
+  }
+
+  private stopPolling(uid: string): void {
+    const timer = this.pollers.get(uid);
+    if (timer) clearInterval(timer);
+    this.pollers.delete(uid);
+    this.seen.delete(uid);
+  }
+
+  /**
    * Mark a chat as read via socket emit.
    */
   public markChatRead(uid: string, chatId: string): boolean {
@@ -273,6 +368,7 @@ class InstantBroadcastSocketManager {
     }
     this.sockets.clear();
     this.configs.clear();
+    for (const uid of Array.from(this.pollers.keys())) this.stopPolling(uid);
   }
 }
 

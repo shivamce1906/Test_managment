@@ -3,6 +3,7 @@ import { Types } from 'mongoose';
 import { getBullConnection } from '../../integrations';
 import {
   Business,
+  Branch,
   Appointment,
   Customer,
   CustomerPlan,
@@ -77,6 +78,31 @@ async function canSendMarketingToday(
   return count < maxMarketingPerDay;
 }
 
+function countTemplateVars(tpl: any): number {
+  const body = String(tpl?.body || '');
+  const matches = body.match(/\{\{([^}]+)\}\}/g) || [];
+  let maxNumeric = 0;
+  const distinct = new Set<string>();
+  for (const m of matches) {
+    const key = m.replace(/[{}]/g, '').trim();
+    distinct.add(key);
+    if (/^\d+$/.test(key)) {
+      maxNumeric = Math.max(maxNumeric, Number(key));
+    }
+  }
+  const declared = Array.isArray(tpl?.variables) ? tpl.variables.length : 0;
+  return Math.max(maxNumeric, distinct.size, declared);
+}
+
+function fitVariablesToTemplate(tpl: any, vars: string[] = [], fallback = '-'): string[] | undefined {
+  const expected = countTemplateVars(tpl);
+  if (expected <= 0) return undefined;
+  const cleaned = vars.map((v) => (v && String(v).trim() ? String(v).trim() : fallback));
+  if (cleaned.length >= expected) return cleaned.slice(0, expected);
+  while (cleaned.length < expected) cleaned.push(fallback);
+  return cleaned;
+}
+
 async function queueAutomationMessage(params: {
   businessId: Types.ObjectId;
   waNumber: any;
@@ -118,16 +144,21 @@ async function queueAutomationMessage(params: {
     return false;
   }
 
-  let resolvedTplId: Types.ObjectId | undefined;
+  let resolvedTpl: any = null;
   if (templateId) {
-    const tpl = await WaTemplate.findOne({ _id: templateId, businessId, status: 'approved' });
-    if (tpl) resolvedTplId = tpl._id;
+    resolvedTpl = await WaTemplate.findOne({ _id: templateId, businessId, status: 'approved' });
   } else if (fallbackTemplateName) {
-    const tpl = await WaTemplate.findOne({ businessId, name: fallbackTemplateName, status: 'approved' });
-    if (tpl) resolvedTplId = tpl._id;
+    resolvedTpl = await WaTemplate.findOne({ businessId, name: fallbackTemplateName, status: 'approved' });
   }
+  const resolvedTplId: Types.ObjectId | undefined = resolvedTpl?._id;
 
   const conversation = await ensureConversation(businessId, waNumber, customer, branchId);
+
+  const fittedVars = resolvedTpl
+    ? fitVariablesToTemplate(resolvedTpl, variables)
+    : !text
+      ? variables
+      : undefined;
 
   const msg = await WaMessage.create({
     businessId,
@@ -135,7 +166,7 @@ async function queueAutomationMessage(params: {
     direction: 'out',
     kind: resolvedTplId || !text ? 'template' : 'text',
     templateId: resolvedTplId,
-    variables: resolvedTplId || !text ? variables : undefined,
+    variables: fittedVars,
     text,
     origin: 'automation',
     originId,
@@ -242,6 +273,23 @@ export function createAutomationWorker(): Worker {
             const cust = await Customer.findOne({ _id: appt.customerId, businessId: bId });
             if (!cust) continue;
 
+            const branch = await Branch.findOne({ _id: appt.branchId, businessId: bId }).select('name').lean();
+            const salonName = branch?.name || business.name || 'our salon';
+            const dateStr = appt.businessDate || getBusinessDate(appt.start);
+            const timeStr = formatIstTime(appt.start);
+            const reminderText = is24h
+              ? `Hi ${cust.name}, reminder: your appointment at ${salonName} is tomorrow (${dateStr}) at ${timeStr}.`
+              : `Hi ${cust.name}, reminder: your appointment at ${salonName} is today (${dateStr}) at ${timeStr}.`;
+
+            // Keep [name, time] for 2-var templates, and provide full details for 3/4-var templates
+            let reminderVars = [cust.name, `${is24h ? '24-hour' : '2-hour'} reminder at ${salonName}`, dateStr, timeStr];
+            if (autoCfg.templateId) {
+              const tplDoc = await WaTemplate.findOne({ _id: autoCfg.templateId, businessId: bId, status: 'approved' }).lean();
+              if (tplDoc && countTemplateVars(tplDoc) === 2) {
+                reminderVars = [cust.name, timeStr];
+              }
+            }
+
             await queueAutomationMessage({
               businessId: bId,
               waNumber,
@@ -250,7 +298,8 @@ export function createAutomationWorker(): Worker {
               dedupeId: `${type}:${appt._id}:${appt.businessDate}`,
               originId: appt._id,
               templateId: autoCfg.templateId,
-              variables: [cust.name, formatIstTime(appt.start)],
+              variables: reminderVars,
+              text: reminderText,
               isMarketing: false,
               todayDateStr,
               maxMarketingPerDay,

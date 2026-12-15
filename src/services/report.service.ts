@@ -127,6 +127,20 @@ const PLAN_KINDS = ['membership', 'package', 'wallet_topup', 'voucher'];
 
 // ---- Database-side bill totals (used by sales-summary and branch-comparison) ----
 const linesNet = (kinds: string[]) => ({
+  $sum: {
+    $map: {
+      input: { $filter: { input: '$lines', as: 'l', cond: { $in: ['$$l.kind', kinds] } } },
+      as: 'l',
+      in: {
+        $subtract: [
+          { $ifNull: ['$$l.recognizedRevenuePaise', '$$l.taxablePaise'] },
+          { $ifNull: ['$$l.refundedPaise', 0] },
+        ],
+      },
+    },
+  },
+});
+const linesRawTaxable = (kinds: string[]) => ({
   $sum: { $map: { input: { $filter: { input: '$lines', as: 'l', cond: { $in: ['$$l.kind', kinds] } } }, as: 'l', in: '$$l.taxablePaise' } },
 });
 const paidBy = (mode: string) => ({
@@ -137,19 +151,37 @@ const BILL_FIGURES = {
   customerId: 1,
   grossPaise: '$totals.grossPaise',
   discountPaise: '$totals.discountPaise',
-  netPaise: '$totals.taxablePaise',
+  netPaise: { $ifNull: ['$totals.recognizedRevenuePaise', '$totals.taxablePaise'] },
   taxPaise: { $add: ['$totals.cgstPaise', '$totals.sgstPaise'] },
   totalPaise: '$totals.totalPaise',
   servicesPaise: linesNet(['service']),
   productsPaise: linesNet(['product']),
-  plansPaise: linesNet(['membership', 'package', 'wallet_topup', 'voucher']),
+  plansPaise: linesRawTaxable(['membership']),
+  prepaidSoldPaise: linesRawTaxable(['package', 'wallet_topup', 'voucher']),
   tipsPaise: { $sum: { $map: { input: { $ifNull: ['$tips', []] }, as: 't', in: '$$t.amountPaise' } } },
   cashPaise: paidBy('cash'),
   upiPaise: paidBy('upi'),
   cardPaise: paidBy('card'),
+  bankPaise: paidBy('bank'),
   walletPaise: paidBy('wallet'),
 };
-const FIGURE_KEYS = ['grossPaise', 'discountPaise', 'netPaise', 'taxPaise', 'totalPaise', 'servicesPaise', 'productsPaise', 'plansPaise', 'tipsPaise', 'cashPaise', 'upiPaise', 'cardPaise', 'walletPaise'];
+const FIGURE_KEYS = [
+  'grossPaise',
+  'discountPaise',
+  'netPaise',
+  'taxPaise',
+  'totalPaise',
+  'servicesPaise',
+  'productsPaise',
+  'plansPaise',
+  'prepaidSoldPaise',
+  'tipsPaise',
+  'cashPaise',
+  'upiPaise',
+  'cardPaise',
+  'bankPaise',
+  'walletPaise',
+];
 /** Group stage: bill count, distinct customers and the sum of every figure. */
 const GROUP_FIGURES: Record<string, any> = {
   bills: { $sum: 1 },
@@ -158,11 +190,13 @@ const GROUP_FIGURES: Record<string, any> = {
 };
 /** One output row in the original field order (missing group means zeros). */
 function figureRow(g: any): Record<string, number> {
-  return {
+  const row: Record<string, number> = {
     bills: g.bills || 0,
     customers: g.customerSet ? g.customerSet.length : 0,
     ...Object.fromEntries(FIGURE_KEYS.map((k) => [k, g[k] || 0])),
   };
+  row.collectionsPaise = (row.cashPaise || 0) + (row.upiPaise || 0) + (row.cardPaise || 0) + (row.bankPaise || 0);
+  return row;
 }
 
 // ----------------------------------------------------
@@ -177,8 +211,15 @@ export async function getDashboardKPIs(ctx: RequestContext, branchId?: string) {
   const match = { businessId: s.businessId, ...branchMatch(s) };
 
   const [bills, receipts, appointments, approvals, balances, openDues, unreadWaCount] = await Promise.all([
-    Bill.find({ ...match, businessDate: { $gte: monthStart < weekStart ? monthStart : weekStart, $lte: today }, status: { $in: EFFECTIVE } }).lean(),
-    DueReceipt.find({ ...match, businessDate: today }).lean(),
+    Bill.find({
+      ...match,
+      $or: [
+        { businessDate: { $gte: monthStart < weekStart ? monthStart : weekStart, $lte: today } },
+        { 'payments.businessDate': today },
+      ],
+      status: { $in: EFFECTIVE },
+    }).lean(),
+    DueReceipt.find({ ...match, businessDate: today, status: { $ne: 'cancelled' } }).lean(),
     Appointment.find({ ...match, businessDate: today }).select('status').lean(),
     Bill.countDocuments({ ...match, status: 'awaiting_approval' }),
     StockBalance.find(match).populate('productId', 'reorderLevels').lean(),
@@ -187,10 +228,22 @@ export async function getDashboardKPIs(ctx: RequestContext, branchId?: string) {
   ]);
 
   const todays = bills.filter((b) => b.businessDate === today);
-  const mtd = bills.filter((b) => b.businessDate >= monthStart);
-  const collections = { cash: 0, upi: 0, card: 0, wallet: 0 } as Record<string, number>;
-  for (const b of todays) for (const p of b.payments) if (p.businessDate === today) collections[p.mode] += p.amountPaise;
-  for (const r of receipts) for (const p of r.payments) collections[p.mode] = (collections[p.mode] || 0) + p.amountPaise;
+  const mtd = bills.filter((b) => b.businessDate >= monthStart && b.businessDate <= today);
+  const collections = { cash: 0, upi: 0, card: 0, bank: 0, totalPaise: 0 } as Record<string, number>;
+  let walletRedeemedPaise = 0;
+  for (const b of bills) {
+    for (const p of b.payments) {
+      if (p.businessDate !== today) continue;
+      if (p.mode === 'wallet') walletRedeemedPaise += p.amountPaise;
+      else if (p.mode in collections) collections[p.mode] += p.amountPaise;
+    }
+  }
+  for (const r of receipts) {
+    for (const p of r.payments) {
+      if (p.mode in collections) collections[p.mode] += p.amountPaise;
+    }
+  }
+  collections.totalPaise = collections.cash + collections.upi + collections.card + collections.bank;
 
   const byStatus: Record<string, number> = {};
   for (const a of appointments) byStatus[a.status] = (byStatus[a.status] || 0) + 1;
@@ -199,8 +252,8 @@ export async function getDashboardKPIs(ctx: RequestContext, branchId?: string) {
   for (const b of todays) {
     for (const l of b.lines.filter((x: any) => x.kind === 'service')) {
       const cur = services.get(String(l.refId)) || { name: l.name, count: 0, netPaise: 0 };
-      cur.count += l.qty;
-      cur.netPaise += l.taxablePaise;
+      cur.count += Math.max(0, l.qty - (l.refundedQty || 0));
+      cur.netPaise += (l.recognizedRevenuePaise ?? l.taxablePaise) - (l.refundedPaise || 0);
       services.set(String(l.refId), cur);
     }
   }
@@ -210,7 +263,8 @@ export async function getDashboardKPIs(ctx: RequestContext, branchId?: string) {
     return level && b.qty <= level.qty;
   }).length;
 
-  const todaySales = sum(todays.map((b) => b.totals.taxablePaise));
+  const earnedOf = (b: any) => b.totals?.recognizedRevenuePaise ?? b.totals?.taxablePaise ?? 0;
+  const todaySales = sum(todays.map(earnedOf));
   const newCustomers = await Customer.countDocuments({ businessId: s.businessId, 'stats.firstVisit': today, _id: { $in: todays.map((b) => b.customerId) } });
 
   const kpis: any = {
@@ -226,17 +280,18 @@ export async function getDashboardKPIs(ctx: RequestContext, branchId?: string) {
       appointmentsCount: appointments.length,
       appointmentsByStatus: byStatus,
       collections,
+      walletRedeemedPaise,
     },
     mtd: {
       from: monthStart,
-      salesPaise: sum(mtd.map((b) => b.totals.taxablePaise)),
+      salesPaise: sum(mtd.map(earnedOf)),
       totalPaise: sum(mtd.map((b) => b.totals.totalPaise)),
       billsCount: mtd.length,
     },
     last7Days: Array.from({ length: 7 }, (_, i) => {
       const d = addDays(weekStart, i);
       const day = bills.filter((b) => b.businessDate === d);
-      return { date: d, salesPaise: sum(day.map((b) => b.totals.taxablePaise)), billsCount: day.length };
+      return { date: d, salesPaise: sum(day.map(earnedOf)), billsCount: day.length };
     }),
     topServicesToday: [...services.values()].sort((a, b) => b.netPaise - a.netPaise).slice(0, 5),
     pendingApprovalsCount: approvals,
@@ -303,7 +358,7 @@ export async function generateStandardReport(ctx: RequestContext, reportName: st
             ]),
         byBilledBy
           ? Promise.resolve([] as any[])
-          : DueReceipt.find({ businessId: s.businessId, ...branchMatch(s), businessDate: { $gte: s.from, $lte: s.to } }).lean(),
+          : DueReceipt.find({ businessId: s.businessId, ...branchMatch(s), businessDate: { $gte: s.from, $lte: s.to }, status: { $ne: 'cancelled' } }).lean(),
       ]);
 
       if (byBilledBy) {
@@ -327,8 +382,9 @@ export async function generateStandardReport(ctx: RequestContext, reportName: st
       for (const rc of receipts as any[]) {
         const r = day(rc.businessDate);
         for (const p of rc.payments) {
-          r[`${p.mode}Paise`] += p.amountPaise;
+          r[`${p.mode}Paise`] = (r[`${p.mode}Paise`] || 0) + p.amountPaise;
           r.duesCollectedPaise += p.amountPaise;
+          if (p.mode !== 'wallet') r.collectionsPaise += p.amountPaise;
         }
       }
       const rows = [...days.values()].sort((a, b) => a.date.localeCompare(b.date));
@@ -371,13 +427,19 @@ export async function generateStandardReport(ctx: RequestContext, reportName: st
       const bills = await billsInRange(s);
       const map = new Map<string, any>();
       for (const b of bills) {
+        const refundedByLine = new Map<string, number>();
+        for (const rf of b.refunds || []) {
+          for (const rl of rf.lines || []) {
+            refundedByLine.set(String(rl.lineId), (refundedByLine.get(String(rl.lineId)) || 0) + (rl.taxablePaise || 0));
+          }
+        }
         for (const l of b.lines.filter((x: any) => x.kind === 'service')) {
           const r = map.get(String(l.refId)) || { serviceId: String(l.refId), name: l.name, count: 0, grossPaise: 0, discountPaise: 0, netPaise: 0, commissionPaise: 0, consumableCostPaise: 0 };
-          r.count += l.qty;
+          r.count += Math.max(0, l.qty - (l.refundedQty || 0));
           r.grossPaise += l.unitPricePaise * l.qty;
           r.discountPaise += l.discountPaise;
-          r.netPaise += l.taxablePaise;
-          r.commissionPaise += sum((l.staff || []).map((st: any) => st.commissionPaise || 0));
+          r.netPaise += Math.max(0, (l.recognizedRevenuePaise ?? l.taxablePaise) - (refundedByLine.get(String(l._id)) || 0));
+          r.commissionPaise += sum((l.staff || []).map((st: any) => Math.max(0, (st.commissionPaise || 0) - (st.refundedCommissionPaise || 0))));
           r.consumableCostPaise += sum((l.consumablesUsed || []).map((c: any) => c.costPaise || 0));
           map.set(String(l.refId), r);
         }
@@ -391,21 +453,34 @@ export async function generateStandardReport(ctx: RequestContext, reportName: st
     case 'product-profitability': {
       const bills = await billsInRange(s);
       const billIds = bills.map((b) => b._id);
-      const movements = await StockMovement.find({ businessId: s.businessId, refType: 'bill', refId: { $in: billIds }, type: 'sale' }).lean();
+      const [movements, restocks] = await Promise.all([
+        StockMovement.find({ businessId: s.businessId, refType: 'bill', refId: { $in: billIds }, type: 'sale' }).lean(),
+        StockMovement.find({ businessId: s.businessId, refType: 'bill', refId: { $in: billIds }, type: 'refund_restock' }).lean(),
+      ]);
       const costByBillProduct = new Map<string, number>();
       for (const m of movements) {
         const k = `${m.refId}:${m.productId}`;
         costByBillProduct.set(k, (costByBillProduct.get(k) || 0) + (m.costPaise || 0));
       }
+      for (const m of restocks) {
+        const k = `${m.refId}:${m.productId}`;
+        costByBillProduct.set(k, Math.max(0, (costByBillProduct.get(k) || 0) - (m.costPaise || 0)));
+      }
       const map = new Map<string, any>();
       for (const b of bills) {
+        const refundedByLine = new Map<string, number>();
+        for (const rf of b.refunds || []) {
+          for (const rl of rf.lines || []) {
+            refundedByLine.set(String(rl.lineId), (refundedByLine.get(String(rl.lineId)) || 0) + (rl.taxablePaise || 0));
+          }
+        }
         for (const l of b.lines.filter((x: any) => x.kind === 'product')) {
           const r = map.get(String(l.refId)) || { productId: String(l.refId), name: l.name, qty: 0, netPaise: 0, costPaise: 0, commissionPaise: 0 };
-          r.qty += l.qty;
-          r.netPaise += l.taxablePaise;
-          r.commissionPaise += sum((l.staff || []).map((st: any) => st.commissionPaise || 0));
+          r.qty += Math.max(0, l.qty - (l.refundedQty || 0));
+          r.netPaise += Math.max(0, l.taxablePaise - (refundedByLine.get(String(l._id)) || 0));
+          r.commissionPaise += sum((l.staff || []).map((st: any) => Math.max(0, (st.commissionPaise || 0) - (st.refundedCommissionPaise || 0))));
           r.costPaise += costByBillProduct.get(`${b._id}:${l.refId}`) || 0;
-          costByBillProduct.delete(`${b._id}:${l.refId}`); // a product twice on one bill: count its cost once
+          costByBillProduct.delete(`${b._id}:${l.refId}`);
           map.set(String(l.refId), r);
         }
       }
@@ -425,8 +500,8 @@ export async function generateStandardReport(ctx: RequestContext, reportName: st
       const spend = new Map<string, { visits: number; spendPaise: number }>();
       for (const b of bills) {
         const cur = spend.get(String(b.customerId)) || { visits: 0, spendPaise: 0 };
-        cur.visits += 1;
-        cur.spendPaise += b.totals.totalPaise;
+        if (b.lines.some((l: any) => l.kind === 'service' || l.kind === 'product')) cur.visits += 1;
+        cur.spendPaise += b.totals?.recognizedRevenuePaise ?? b.totals?.taxablePaise ?? 0;
         spend.set(String(b.customerId), cur);
       }
       const customers = await Customer.find({ businessId: s.businessId, _id: { $in: [...spend.keys()].map(toObjectId) } }).select('name stats').lean();
@@ -435,7 +510,7 @@ export async function generateStandardReport(ctx: RequestContext, reportName: st
       const lapsedCount = await Customer.countDocuments({
         businessId: s.businessId,
         mergedInto: { $exists: false },
-        'stats.lastVisit': { $lt: addDays(getBusinessDate(), -60) },
+        'stats.lastVisit': { $lte: addDays(getBusinessDate(), -60) },
       });
       const rows = customers
         .map((c) => ({ customerId: String(c._id), name: c.name, visits: spend.get(String(c._id))!.visits, spendPaise: spend.get(String(c._id))!.spendPaise, firstVisit: c.stats?.firstVisit, new: isNew(c) }))
@@ -482,18 +557,25 @@ export async function generateStandardReport(ctx: RequestContext, reportName: st
         staff.map((st) => [String(st._id), { staffId: String(st._id), name: st.name, designation: st.designation, branch: branchLabel(st.branchId), services: 0, serviceSalesPaise: 0, productSalesPaise: 0, commissionPaise: 0, tipsPaise: 0 }])
       );
       for (const b of bills) {
+        const refundedByLine = new Map<string, number>();
+        for (const rf of b.refunds || []) {
+          for (const rl of rf.lines || []) {
+            refundedByLine.set(String(rl.lineId), (refundedByLine.get(String(rl.lineId)) || 0) + (rl.taxablePaise || 0));
+          }
+        }
         for (const l of b.lines) {
+          const lineNet = Math.max(0, (l.recognizedRevenuePaise ?? l.taxablePaise) - (refundedByLine.get(String(l._id)) || 0));
           for (const st of l.staff || []) {
             const r = map.get(String(st.staffId));
             if (!r) continue;
-            const share = Math.round((l.taxablePaise * (st.splitBps || 10000)) / 10000);
+            const share = Math.round((lineNet * (st.splitBps || 10000)) / 10000);
             if (l.kind === 'service') {
-              r.services += l.qty;
+              r.services += Math.max(0, l.qty - (l.refundedQty || 0));
               r.serviceSalesPaise += share;
             } else if (l.kind === 'product') {
               r.productSalesPaise += share;
             }
-            r.commissionPaise += st.commissionPaise || 0;
+            r.commissionPaise += Math.max(0, (st.commissionPaise || 0) - (st.refundedCommissionPaise || 0));
           }
         }
         for (const t of b.tips || []) {
@@ -616,16 +698,25 @@ export async function generateStandardReport(ctx: RequestContext, reportName: st
     case 'expenses-pnl': {
       const [bills, expenses, runs] = await Promise.all([
         billsInRange(s, { withRefundsInRange: true }),
-        Expense.find({ businessId: s.businessId, ...branchMatch(s), businessDate: { $gte: s.from, $lte: s.to }, deletedAt: null }).lean(),
+        Expense.find({
+          businessId: s.businessId,
+          ...branchMatch(s),
+          businessDate: { $gte: s.from, $lte: s.to },
+          category: { $ne: 'salary_advance' },
+          deletedAt: null,
+        }).lean(),
         PayrollRun.find({ businessId: s.businessId, ...branchMatch(s), month: { $gte: s.from.slice(0, 7), $lte: s.to.slice(0, 7) }, status: { $in: ['locked', 'paid'] } }).lean(),
       ]);
       const sales = bills.filter((b) => EFFECTIVE.includes(b.status) && inRange(b.businessDate, s));
-      const productMoves = await StockMovement.find({ businessId: s.businessId, refType: 'bill', refId: { $in: sales.map((b) => b._id) }, type: 'sale' }).lean();
-      const revenuePaise = sum(sales.map((b) => b.totals.taxablePaise));
+      const [productMoves, restockMoves] = await Promise.all([
+        StockMovement.find({ businessId: s.businessId, refType: 'bill', refId: { $in: sales.map((b) => b._id) }, type: 'sale' }).lean(),
+        StockMovement.find({ businessId: s.businessId, refType: 'bill', refId: { $in: sales.map((b) => b._id) }, type: 'refund_restock' }).lean(),
+      ]);
+      const revenuePaise = sum(sales.map((b) => b.totals?.recognizedRevenuePaise ?? b.totals?.taxablePaise ?? 0));
       const refundsPaise = sum(bills.flatMap((b) => (b.refunds || []).filter((r: any) => inRange(r.businessDate, s)).map((r: any) => r.amountPaise)));
-      const productCostPaise = sum(productMoves.map((m) => m.costPaise || 0));
+      const productCostPaise = Math.max(0, sum(productMoves.map((m) => m.costPaise || 0)) - sum(restockMoves.map((m) => m.costPaise || 0)));
       const consumableCostPaise = sum(sales.flatMap((b) => b.lines.flatMap((l: any) => (l.consumablesUsed || []).map((c: any) => c.costPaise || 0))));
-      const commissionPaise = sum(sales.flatMap((b) => b.lines.flatMap((l: any) => (l.staff || []).map((st: any) => st.commissionPaise || 0))));
+      const commissionPaise = sum(sales.flatMap((b) => b.lines.flatMap((l: any) => (l.staff || []).map((st: any) => Math.max(0, (st.commissionPaise || 0) - (st.refundedCommissionPaise || 0))))));
       const salariesPaise = sum(runs.flatMap((r: any) => r.lines.map((l: any) => l.salaryPaise + l.overtimePaise + (l.incentivesPaise || 0))));
       const byCategory = new Map<string, number>();
       for (const e of expenses) byCategory.set(e.category, (byCategory.get(e.category) || 0) + e.amountPaise);
@@ -688,22 +779,54 @@ export async function generateStandardReport(ctx: RequestContext, reportName: st
         sgstPaise: b.totals.sgstPaise,
         totalPaise: b.totals.totalPaise,
       }));
-      // B2C summary by rate, and the HSN/SAC summary (Table 12)
+      // B2C summary by rate, and the HSN/SAC summary (Table 12), net of line-level credit notes
       const byRate = new Map<number, any>();
       const byHsn = new Map<string, any>();
+      const creditNotes: any[] = [];
       for (const b of bills) {
+        const lineRefunds = new Map<string, { qty: number; taxablePaise: number; cgstPaise: number; sgstPaise: number }>();
+        for (const rf of b.refunds || []) {
+          if (rf.creditNoteNo || (rf.lines && rf.lines.length)) {
+            const rfLines = rf.lines || [];
+            creditNotes.push({
+              creditNoteNo: rf.creditNoteNo || '—',
+              invoiceNo: b.invoiceNo,
+              date: rf.businessDate,
+              branch: branchLabel(b.branchId),
+              customer: b.customerSnap?.name,
+              taxablePaise: sum(rfLines.map((rl: any) => rl.taxablePaise || 0)),
+              cgstPaise: sum(rfLines.map((rl: any) => rl.cgstPaise || 0)),
+              sgstPaise: sum(rfLines.map((rl: any) => rl.sgstPaise || 0)),
+              totalPaise: rf.amountPaise,
+              reason: rf.reason,
+            });
+            for (const rl of rfLines) {
+              const cur = lineRefunds.get(String(rl.lineId)) || { qty: 0, taxablePaise: 0, cgstPaise: 0, sgstPaise: 0 };
+              cur.qty += rl.qty || 0;
+              cur.taxablePaise += rl.taxablePaise || 0;
+              cur.cgstPaise += rl.cgstPaise || 0;
+              cur.sgstPaise += rl.sgstPaise || 0;
+              lineRefunds.set(String(rl.lineId), cur);
+            }
+          }
+        }
         for (const l of b.lines.filter((x: any) => x.gstBps > 0)) {
+          const rf = lineRefunds.get(String(l._id));
+          const netQty = Math.max(0, l.qty - (rf?.qty || 0));
+          const netTaxable = Math.max(0, l.taxablePaise - (rf?.taxablePaise || 0));
+          const netCgst = Math.max(0, l.cgstPaise - (rf?.cgstPaise || 0));
+          const netSgst = Math.max(0, l.sgstPaise - (rf?.sgstPaise || 0));
           const r = byRate.get(l.gstBps) || { ratePct: l.gstBps / 100, taxablePaise: 0, cgstPaise: 0, sgstPaise: 0 };
-          r.taxablePaise += l.taxablePaise;
-          r.cgstPaise += l.cgstPaise;
-          r.sgstPaise += l.sgstPaise;
+          r.taxablePaise += netTaxable;
+          r.cgstPaise += netCgst;
+          r.sgstPaise += netSgst;
           byRate.set(l.gstBps, r);
           const key = `${l.hsnSac || ''}:${l.gstBps}`;
           const h = byHsn.get(key) || { hsnSac: l.hsnSac || '', ratePct: l.gstBps / 100, qty: 0, taxablePaise: 0, cgstPaise: 0, sgstPaise: 0 };
-          h.qty += l.qty;
-          h.taxablePaise += l.taxablePaise;
-          h.cgstPaise += l.cgstPaise;
-          h.sgstPaise += l.sgstPaise;
+          h.qty += netQty;
+          h.taxablePaise += netTaxable;
+          h.cgstPaise += netCgst;
+          h.sgstPaise += netSgst;
           byHsn.set(key, h);
         }
       }
@@ -780,8 +903,9 @@ export async function generateStandardReport(ctx: RequestContext, reportName: st
         b2b: [], // customer GSTINs are not captured on bills yet, so every invoice is B2C
         b2cs,
         hsn,
+        creditNotes,
         rows: invoices,
-        sheets: { Invoices: invoices, 'B2C by rate': b2cs, 'HSN summary': hsn },
+        sheets: { Invoices: invoices, 'B2C by rate': b2cs, 'HSN summary': hsn, 'Credit Notes': creditNotes },
         offlineTool,
       };
     }

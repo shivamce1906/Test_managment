@@ -6,6 +6,7 @@ import {
   getExpenses,
   createRecurringExpense,
   getRecurringExpenses,
+  logRecurringExpenseThisMonth,
   createPettyCashEntry,
   getPettyCashEntries,
   calculateExpected,
@@ -65,6 +66,15 @@ export class DayendController {
     try {
       const result = await getRecurringExpenses(req.ctx, req.params.branchId);
       res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async logRecurringExpenseThisMonth(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const result = await logRecurringExpenseThisMonth(req.ctx, req.params.branchId, req.params.id, req.body);
+      res.status(201).json(result);
     } catch (err) {
       next(err);
     }

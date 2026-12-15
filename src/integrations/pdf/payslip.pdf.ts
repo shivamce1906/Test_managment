@@ -13,6 +13,7 @@ const monthLabel = (month: string) =>
 const DESIGNATION: Record<string, string> = {
   stylist: 'Stylist',
   senior_stylist: 'Senior Stylist',
+  artist: 'Artist',
   beautician: 'Beautician',
   receptionist: 'Receptionist',
   manager: 'Manager',
@@ -111,6 +112,19 @@ export function renderPayslipPdf(data: PayslipPdfData): Promise<Buffer> {
     y = doc.y + 2;
     for (const a of adjustments) {
       doc.font('Helvetica').fontSize(8.5).fillColor('#444').text(`${a.field.replace(/Paise$/, '')}: ${a.deltaPaise > 0 ? '+' : ''}${rs(a.deltaPaise)} — ${a.reason}`, left, y);
+      y = doc.y + 1;
+    }
+  }
+
+  const breakdown = line.commissionBreakdown || [];
+  if (breakdown.length) {
+    y = Math.max(y + 16, doc.y + 14);
+    doc.font('Helvetica-Bold').fontSize(9).fillColor('#000').text('Commission breakdown (per bill)', left, y);
+    y = doc.y + 4;
+    for (const c of breakdown.slice(0, 20)) {
+      const label = `${c.businessDate} · ${c.invoiceNo} · ${c.lineName}${c.carriedForward ? ' (carried forward)' : ''}`;
+      doc.font('Helvetica').fontSize(8).fillColor('#333').text(label, left, y, { width: width - 90 });
+      doc.text(rs(c.commissionPaise), left + width - 90, y, { width: 90, align: 'right' });
       y = doc.y + 1;
     }
   }

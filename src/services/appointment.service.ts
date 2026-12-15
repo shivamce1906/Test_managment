@@ -33,7 +33,7 @@ const VALID_TRANSITIONS: Record<string, string[]> = {
   booked: ['confirmed', 'arrived', 'cancelled', 'no_show'],
   confirmed: ['arrived', 'in_service', 'cancelled', 'no_show'],
   arrived: ['in_service', 'cancelled'],
-  in_service: ['completed'],
+  in_service: ['completed', 'cancelled'],
   completed: [],
   cancelled: [],
   no_show: [],
@@ -212,7 +212,7 @@ export class AppointmentService {
   private async buildLines(
     businessId: Types.ObjectId,
     branchId: Types.ObjectId,
-    inputLines: { serviceId: string; staffId?: string; start: string }[],
+    inputLines: { serviceId: string; variantId?: string; staffId?: string; start: string }[],
     session: ClientSession,
     excludeAppointmentId?: Types.ObjectId
   ): Promise<any[]> {
@@ -227,8 +227,19 @@ export class AppointmentService {
         throw new AppError(404, 'NOT_FOUND', `Service ${line.serviceId} not found`);
       }
 
+      let durationMin = service.durationMin;
+      let serviceName = service.name;
+      if (line.variantId) {
+        const variant = ((service as any).variants || []).find((v: any) => v._id?.toString() === String(line.variantId) && v.active !== false);
+        if (!variant) {
+          throw new AppError(404, 'NOT_FOUND', `Service variant ${line.variantId} not found`);
+        }
+        durationMin = variant.durationMin || service.durationMin;
+        serviceName = `${service.name} — ${variant.name}`;
+      }
+
       const lineStart = new Date(line.start);
-      const lineEnd = new Date(lineStart.getTime() + service.durationMin * 60 * 1000);
+      const lineEnd = new Date(lineStart.getTime() + durationMin * 60 * 1000);
 
       let staffId: Types.ObjectId;
       if (line.staffId) {
@@ -277,7 +288,7 @@ export class AppointmentService {
       lines.push({
         _id: new Types.ObjectId(),
         serviceId,
-        serviceName: service.name,
+        serviceName,
         staffId,
         start: lineStart,
         end: lineEnd,
@@ -330,6 +341,7 @@ export class AppointmentService {
       const maxEnd = new Date(Math.max(...lines.map((l) => l.end.getTime())));
       const businessDate = getBusinessDate(minStart);
 
+      const initialStatus = data.source === 'walk_in' ? 'in_service' : 'booked';
       const appt = new Appointment({
         businessId,
         branchId,
@@ -338,13 +350,13 @@ export class AppointmentService {
         lines,
         start: minStart,
         end: maxEnd,
-        status: 'booked',
+        status: initialStatus,
         statusLog: [
           {
-            status: 'booked',
+            status: initialStatus,
             at: new Date(),
             by: toObjectId(ctx.userId),
-            reason: 'Initial booking',
+            reason: data.source === 'walk_in' ? 'Walk-in check-in' : 'Initial booking',
           },
         ],
         source: data.source || 'phone',
@@ -537,26 +549,67 @@ export class AppointmentService {
 
   /**
    * Quick walk-in appointment creation starting now.
+   * Assigns multi-service walk-ins in parallel across free eligible stylists starting at `now` when
+   * possible, falling back to sequential slots when fewer stylists are available (J-5).
+   * Walk-ins start with status 'in_service' (in chair) (J-6).
    */
   async createWalkIn(ctx: RequestContext, branchIdStr: string, data: any): Promise<IAppointment> {
+    const businessId = toObjectId(ctx.businessId!);
+    const branchId = toObjectId(branchIdStr);
     const now = new Date();
-    // Round now to next 5 minutes
     const remainder = 5 * 60 * 1000 - (now.getTime() % (5 * 60 * 1000));
-    let startTime = new Date(now.getTime() + remainder);
+    const baseStart = new Date(now.getTime() + remainder);
 
-    const linesInput: any[] = [];
-    for (const serviceId of data.serviceIds) {
-      linesInput.push({
-        serviceId,
-        start: startTime.toISOString(),
-      });
-      // Look up service duration to increment startTime for next service
-      const svc = await Service.findOne({ _id: toObjectId(serviceId), businessId: toObjectId(ctx.businessId!) });
-      if (!svc) {
-        throw new AppError(404, 'NOT_FOUND', `Service ${serviceId} not found`);
+    const parallel = data.parallel !== false;
+    const services = await Promise.all(
+      data.serviceIds.map(async (id: string) => {
+        const svc = await Service.findOne({ _id: toObjectId(id), businessId, active: true });
+        if (!svc) throw new AppError(404, 'NOT_FOUND', `Service ${id} not found`);
+        return svc;
+      })
+    );
+
+    const activeStaff = await Staff.find({
+      businessId,
+      branchId,
+      status: 'active',
+      designation: { $nin: NON_SERVICE_DESIGNATIONS },
+    }).sort({ createdAt: 1 });
+
+    const linesInput: { serviceId: string; staffId?: string; start: string }[] = [];
+    const claimed: { staffId: Types.ObjectId; start: Date; end: Date }[] = [];
+    let sequentialStart = new Date(baseStart);
+
+    for (const svc of services) {
+      const durationMs = svc.durationMin * 60 * 1000;
+      let assigned = false;
+
+      if (parallel) {
+        const start = new Date(baseStart);
+        const end = new Date(start.getTime() + durationMs);
+        for (const st of activeStaff) {
+          if (svc.eligibleStaffIds.length > 0 && !svc.eligibleStaffIds.some((id: Types.ObjectId) => id.equals(st._id))) continue;
+          if (st.serviceIds.length > 0 && !st.serviceIds.some((id: Types.ObjectId) => id.equals(svc._id))) continue;
+          if (claimed.some((c) => c.staffId.equals(st._id) && overlaps(c, { start, end }))) continue;
+          try {
+            await this.checkSlotClash(businessId, branchId, st._id, svc._id, start, end);
+            linesInput.push({ serviceId: svc._id.toString(), staffId: st._id.toString(), start: start.toISOString() });
+            claimed.push({ staffId: st._id, start, end });
+            if (end > sequentialStart) sequentialStart = end;
+            assigned = true;
+            break;
+          } catch (err) {
+            if (!(err instanceof AppError)) throw err;
+          }
+        }
       }
-      const durationMin = svc.durationMin;
-      startTime = new Date(startTime.getTime() + durationMin * 60 * 1000);
+
+      if (!assigned) {
+        const start = new Date(sequentialStart);
+        const end = new Date(start.getTime() + durationMs);
+        linesInput.push({ serviceId: svc._id.toString(), start: start.toISOString() });
+        sequentialStart = end;
+      }
     }
 
     return this.createAppointment(ctx, branchIdStr, {

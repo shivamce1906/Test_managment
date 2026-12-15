@@ -7,7 +7,7 @@ export interface IStockMovement extends Document {
   branchId: Types.ObjectId;
   productId: Types.ObjectId;
   pool: 'retail' | 'consumable';
-  type: 'purchase' | 'sale' | 'service_use' | 'transfer_out' | 'transfer_in' | 'adjust' | 'internal_use' | 'cancel_reverse' | 'audit' | 'imported';
+  type: 'purchase' | 'sale' | 'service_use' | 'transfer_out' | 'transfer_in' | 'adjust' | 'internal_use' | 'cancel_reverse' | 'refund_restock' | 'audit' | 'imported';
   qty: number;
   costPaise: number;
   refType?: string;
@@ -28,7 +28,7 @@ const stockMovementSchema = new Schema<IStockMovement>(
     pool: { type: String, enum: ['retail', 'consumable'], required: true },
     type: {
       type: String,
-      enum: ['purchase', 'sale', 'service_use', 'transfer_out', 'transfer_in', 'adjust', 'internal_use', 'cancel_reverse', 'audit', 'imported'],
+      enum: ['purchase', 'sale', 'service_use', 'transfer_out', 'transfer_in', 'adjust', 'internal_use', 'cancel_reverse', 'refund_restock', 'audit', 'imported'],
       required: true,
     },
     qty: { type: Number, required: true },

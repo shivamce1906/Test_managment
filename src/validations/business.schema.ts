@@ -95,6 +95,7 @@ export const updateBusinessSettingsSchema = z.object({
     maxMarketingPerDay: z.number().int().nonnegative().optional(),
   }).optional(),
   ownerWhatsappPhone: z.string().min(10).optional(),
+  staffDesignations: z.array(z.string().trim().min(1)).min(1).optional(),
 });
 
 export const createBranchSchema = z.object({

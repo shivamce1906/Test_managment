@@ -25,6 +25,10 @@ export interface IPlan extends Document {
     valuePaise: number;
   };
   branchScope: Types.ObjectId[];
+  saleCommission?: {
+    type: 'pct' | 'fixed';
+    value: number;
+  };
   active: boolean;
   createdAt: Date;
   updatedAt: Date;
@@ -57,6 +61,10 @@ const planSchema = new Schema<IPlan>(
       valuePaise: { type: Number },
     },
     branchScope: [{ type: Schema.Types.ObjectId, ref: 'branches' }],
+    saleCommission: {
+      type: { type: String, enum: ['pct', 'fixed'] },
+      value: { type: Number },
+    },
     active: { type: Boolean, default: true, required: true },
   },
   {

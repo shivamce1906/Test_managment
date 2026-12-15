@@ -45,6 +45,7 @@ export interface IBusiness extends Document {
   ownerWhatsappPhone: string;
   defaultWaNumberId?: Types.ObjectId;
   headBranchId?: Types.ObjectId;
+  staffDesignations?: string[];
   status: 'active' | 'suspended';
   createdAt: Date;
   updatedAt: Date;
@@ -96,6 +97,10 @@ const businessSchema = new Schema<IBusiness>(
     ownerWhatsappPhone: { type: String, required: true },
     defaultWaNumberId: { type: Schema.Types.ObjectId, ref: 'waNumbers' },
     headBranchId: { type: Schema.Types.ObjectId, ref: 'branches' },
+    staffDesignations: {
+      type: [String],
+      default: ['stylist', 'senior_stylist', 'artist', 'beautician', 'receptionist', 'manager', 'helper', 'other'],
+    },
     status: { type: String, enum: ['active', 'suspended'], default: 'active', required: true },
   },
   {

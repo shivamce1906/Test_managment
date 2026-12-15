@@ -6,7 +6,13 @@ export const createStaffSchema = z.object({
   branchId: objectIdSchema,
   name: z.string().min(1, 'Staff name is required'),
   phone: z.string().min(10, 'Valid 10-digit phone is required'),
-  designation: z.enum(['stylist', 'senior_stylist', 'beautician', 'receptionist', 'manager', 'helper', 'other']),
+  designation: z.string().trim().min(1, 'Designation is required'),
+  userId: objectIdSchema.optional(),
+  permissions: z.object({
+    canBill: z.boolean().optional(),
+    canSell: z.boolean().optional(),
+  }).optional(),
+  weekOffDays: z.array(z.number().int().min(0).max(6)).optional(),
   joiningDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'joiningDate must be YYYY-MM-DD'),
   serviceIds: z.array(objectIdSchema).default([]),
   salary: z.object({
@@ -16,6 +22,7 @@ export const createStaffSchema = z.object({
   commission: z.object({
     service: commissionRuleSchema.optional(),
     productBps: z.number().int().nonnegative().optional(),
+    planSaleBps: z.number().int().nonnegative().optional(),
     overtimePerHourPaise: z.number().int().nonnegative().optional(),
   }).optional(),
   statutory: z.object({
@@ -98,7 +105,7 @@ export const createAdvanceSchema = z.object({
 export const listStaffQuerySchema = z.object({
   branchId: objectIdSchema.optional(),
   status: z.enum(['active', 'exited']).optional(),
-  designation: z.enum(['stylist', 'senior_stylist', 'beautician', 'receptionist', 'manager', 'helper', 'other']).optional(),
+  designation: z.string().trim().min(1).optional(),
   q: z.string().trim().max(100).optional(),
 });
 

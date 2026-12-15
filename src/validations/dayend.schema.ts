@@ -1,8 +1,10 @@
 import { z } from 'zod';
 import { objectIdSchema, isoDateSchema } from './common.schema';
 
+export const EXPENSE_CATEGORIES = ['rent', 'electricity', 'tea_snacks', 'repairs', 'marketing', 'other'] as const;
+
 export const createExpenseSchema = z.object({
-  category: z.enum(['rent', 'electricity', 'salary_advance', 'tea_snacks', 'repairs', 'marketing', 'other']),
+  category: z.enum(EXPENSE_CATEGORIES),
   amountPaise: z.number().int().positive('Amount must be positive'),
   mode: z.enum(['cash', 'upi', 'card', 'bank']),
   paidFrom: z.enum(['till', 'petty_cash', 'bank']),
@@ -10,6 +12,7 @@ export const createExpenseSchema = z.object({
   receiptKey: z.string().optional(),
   recurringId: objectIdSchema.optional(),
   businessDate: isoDateSchema.optional(),
+  confirmDuplicate: z.boolean().optional(),
 });
 
 export const updateExpenseSchema = createExpenseSchema.partial();
@@ -18,17 +21,25 @@ export const listExpensesQuerySchema = z.object({
   date: isoDateSchema.optional(),
   from: isoDateSchema.optional(),
   to: isoDateSchema.optional(),
-  category: z.enum(['rent', 'electricity', 'salary_advance', 'tea_snacks', 'repairs', 'marketing', 'other']).optional(),
+  category: z.enum(EXPENSE_CATEGORIES).optional(),
 });
 
 export const closureParamsSchema = z.object({ branchId: objectIdSchema, date: isoDateSchema });
 export const pettyCashQuerySchema = z.object({ date: isoDateSchema.optional() });
 
 export const createRecurringExpenseSchema = z.object({
-  category: z.enum(['rent', 'electricity', 'salary_advance', 'tea_snacks', 'repairs', 'marketing', 'other']),
+  category: z.enum(EXPENSE_CATEGORIES),
   amountPaise: z.number().int().positive(),
   dayOfMonth: z.number().int().min(1).max(31),
   active: z.boolean().default(true),
+});
+
+export const logRecurringExpenseSchema = z.object({
+  mode: z.enum(['cash', 'upi', 'card', 'bank']).default('bank'),
+  paidFrom: z.enum(['till', 'petty_cash', 'bank']).default('bank'),
+  businessDate: isoDateSchema.optional(),
+  note: z.string().optional(),
+  confirmDuplicate: z.boolean().optional(),
 });
 
 export const createPettyCashSchema = z.object({
@@ -42,6 +53,9 @@ export const submitDayClosureSchema = z.object({
   cashPaise: z.number().int().nonnegative(),
   upiPaise: z.number().int().nonnegative(),
   cardPaise: z.number().int().nonnegative(),
+  bankPaise: z.number().int().nonnegative().optional(),
+  depositPaise: z.number().int().nonnegative().optional(),
+  carryForwardPaise: z.number().int().nonnegative().optional(),
   diffReason: z.string().optional(),
 });
 

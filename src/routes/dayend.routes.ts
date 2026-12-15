@@ -8,6 +8,7 @@ import {
   createExpenseSchema,
   updateExpenseSchema,
   createRecurringExpenseSchema,
+  logRecurringExpenseSchema,
   createPettyCashSchema,
   submitDayClosureSchema,
   reopenDayClosureSchema,
@@ -30,6 +31,7 @@ dayendRouter.delete('/expenses/:id', requireRole('owner', 'manager'), requirePer
 // 2. Recurring Expenses
 dayendRouter.post('/branches/:branchId/recurring-expenses', requireBranchAccess, requireRole('owner', 'manager'), validate({ body: createRecurringExpenseSchema }), DayendController.createRecurringExpense);
 dayendRouter.get('/branches/:branchId/recurring-expenses', requireBranchAccess, DayendController.getRecurringExpenses);
+dayendRouter.post('/branches/:branchId/recurring-expenses/:id/log', requireBranchAccess, requireRole('owner', 'manager'), validate({ body: logRecurringExpenseSchema }), DayendController.logRecurringExpenseThisMonth);
 
 // 3. Petty Cash Entries
 dayendRouter.post('/branches/:branchId/petty-cash', requireBranchAccess, validate({ body: createPettyCashSchema }), DayendController.createPettyCash);

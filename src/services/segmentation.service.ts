@@ -67,6 +67,9 @@ export class SegmentationService {
         filter['stats.lastVisit'] = { $lte: cutoff };
       }
     }
+    if ((criteria as any).customerType === 'lapsed') {
+      filter['stats.lastVisit'] = { $lte: this.getDateNDaysAgo(60) };
+    }
 
     // 3. High Spending Tier
     if (criteria.spendTier) {
@@ -257,6 +260,12 @@ export class SegmentationService {
         name: 'Inactive Customers (90+ Days)',
         description: 'No visit for over 90 days',
         criteria: { inactivityDays: 90 },
+      },
+      {
+        key: 'lapsed',
+        name: 'Lapsed Customers (60+ Days)',
+        description: 'No visit for 60 or more days',
+        criteria: { inactivityDays: 61 },
       },
       {
         key: 'high_spenders_top10',

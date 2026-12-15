@@ -46,6 +46,7 @@ inventoryRouter.get('/branches/:branchId/stock/movements', requireBranchAccess, 
 inventoryRouter.post('/branches/:branchId/stock/adjust', requireBranchAccess, requireRole('owner', 'manager', 'branch'), validate({ body: adjustStockSchema }), inventoryController.adjustStock);
 
 // 4. Purchase Orders
+inventoryRouter.get('/branches/:branchId/purchase-orders/reorder-prefill', requireBranchAccess, requireRole('owner', 'manager', 'branch'), inventoryController.getReorderPrefill);
 inventoryRouter.post('/purchase-orders', requireRole('owner', 'manager', 'branch'), validate({ body: createPurchaseOrderSchema }), inventoryController.createPurchaseOrder);
 inventoryRouter.get('/purchase-orders', requireRole('owner', 'manager', 'branch'), validate({ query: listPurchaseOrdersQuerySchema }), inventoryController.getPurchaseOrders);
 inventoryRouter.get('/purchase-orders/:id', requireRole('owner', 'manager', 'branch'), validate({ params: idParamSchema }), inventoryController.getPurchaseOrderById);

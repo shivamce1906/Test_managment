@@ -5,6 +5,7 @@ import {
   Branch,
   BranchRequest,
   User,
+  Staff,
   EmailRegistry,
   Automation,
   withTransaction,
@@ -772,6 +773,9 @@ export class BusinessService {
 
     const businessId = toObjectId(ctx.businessId!);
     await assertRefsInBusiness(Branch, businessId, data.branchIds, 'branches');
+    if (data.staffId) {
+      await assertRefsInBusiness(Staff, businessId, [data.staffId], 'staff');
+    }
     const passwordHash = await hashPassword(data.password);
 
     return withTransaction(async (session) => {
@@ -790,6 +794,14 @@ export class BusinessService {
         failedLogins: 0,
       });
       await manager.save({ session });
+
+      if (data.staffId) {
+        await Staff.updateOne(
+          { _id: toObjectId(data.staffId), businessId },
+          { $set: { userId: manager._id } },
+          { session }
+        );
+      }
 
       await new EmailRegistry({
         _id: email,
@@ -848,7 +860,16 @@ export class BusinessService {
       manager.status = updates.status;
     }
     if (updates.staffId !== undefined) {
+      if (updates.staffId) {
+        await assertRefsInBusiness(Staff, manager.businessId, [updates.staffId], 'staff');
+      }
+      if (manager.staffId && manager.staffId.toString() !== String(updates.staffId || '')) {
+        await Staff.updateOne({ _id: manager.staffId, businessId: manager.businessId }, { $unset: { userId: 1 } });
+      }
       manager.staffId = updates.staffId ? toObjectId(updates.staffId) : undefined;
+      if (manager.staffId) {
+        await Staff.updateOne({ _id: manager.staffId, businessId: manager.businessId }, { $set: { userId: manager._id } });
+      }
     }
 
     await manager.save();

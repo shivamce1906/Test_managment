@@ -100,7 +100,7 @@ export async function getStockBalances(
   if (filter?.pool) query.pool = filter.pool;
   if (filter?.productId) query.productId = toObjectId(filter.productId);
 
-  const balances = await StockBalance.find(query).populate('productId', 'name brand type sku useUnit purchaseUnit unitsPerPurchase reorderLevels purchasePricePaise sellingPricePaise active');
+  const balances = await StockBalance.find(query).populate('productId', 'name brand type sku useUnit purchaseUnit unitsPerPurchase reorderLevels preferredVendorId purchasePricePaise sellingPricePaise active');
   const rows = balances.map((b: any) => {
     const product = b.productId;
     const reorder = product?.reorderLevels?.find((r: any) => r.branchId.toString() === branchId.toString());
@@ -118,6 +118,65 @@ export async function getStockBalances(
     return row;
   });
   return filter?.lowOnly ? rows.filter((r) => r.low) : rows;
+}
+
+export async function getReorderPrefillPOs(
+  ctx: RequestContext,
+  branchId: string | Types.ObjectId
+) {
+  if (!ctx.businessId) {
+    throw new AppError(400, ErrorCode.TENANT_SCOPE_MISSING, 'Business context missing');
+  }
+  assertManages(ctx, branchId, 'purchase order prefill');
+  const businessId = toObjectId(ctx.businessId);
+  const brId = toObjectId(branchId);
+
+  const [balances, products, vendors] = await Promise.all([
+    StockBalance.find({ businessId, branchId: brId }).lean(),
+    Product.find({ businessId, active: true }).lean(),
+    Vendor.find({ businessId }).select('name').lean(),
+  ]);
+
+  const vendorNameById = new Map(vendors.map((v) => [v._id.toString(), v.name]));
+  const qtyByProd = new Map<string, number>();
+  for (const b of balances) {
+    const k = b.productId.toString();
+    const cur = qtyByProd.get(k);
+    qtyByProd.set(k, cur === undefined ? b.qty : Math.min(cur, b.qty));
+  }
+
+  const groups = new Map<string, { vendorId: string | null; vendorName: string; items: any[] }>();
+  for (const prod of products) {
+    const reorder = (prod.reorderLevels || []).find((r: any) => r.branchId.toString() === brId.toString());
+    if (!reorder) continue;
+    const currentQty = qtyByProd.get(prod._id.toString()) ?? 0;
+    if (currentQty > reorder.qty) continue;
+
+    const deficit = Math.max(1, reorder.qty - currentQty);
+    const qtyPurchaseUnits = Math.max(1, Math.ceil(deficit / (prod.unitsPerPurchase || 1)));
+    const vendorId = (prod as any).preferredVendorId ? String((prod as any).preferredVendorId) : null;
+    const key = vendorId || 'unassigned';
+    if (!groups.has(key)) {
+      groups.set(key, {
+        vendorId,
+        vendorName: vendorId ? vendorNameById.get(vendorId) || 'Vendor' : 'Unassigned Vendor',
+        items: [],
+      });
+    }
+    groups.get(key)!.items.push({
+      productId: prod._id,
+      name: prod.name,
+      currentQty,
+      reorderLevel: reorder.qty,
+      useUnit: prod.useUnit,
+      purchaseUnit: prod.purchaseUnit,
+      unitsPerPurchase: prod.unitsPerPurchase,
+      qtyPurchaseUnits,
+      ratePaise: hidesCost(ctx) ? undefined : prod.purchasePricePaise,
+    });
+  }
+
+  return { branchId: brId, drafts: [...groups.values()] };
 }
 
 export async function getStockMovements(
@@ -887,6 +946,7 @@ export async function receiveTransfer(
         { upsert: true, session }
       );
 
+      const prod = await Product.findOne({ _id: item.productId, businessId }).session(session);
       await StockMovement.create(
         [
           {
@@ -896,6 +956,7 @@ export async function receiveTransfer(
             pool: item.pool,
             type: 'transfer_in',
             qty: recItem.receivedQty,
+            costPaise: Math.round(unitCost(prod) * recItem.receivedQty),
             refType: 'transfer',
             refId: transfer._id,
             reason: recItem.mismatchReason,
@@ -927,8 +988,62 @@ export async function receiveTransfer(
       targetId: transfer._id,
     });
 
-    return transfer;
+    const populated = await Transfer.findOne({ _id: transfer._id, businessId })
+      .populate('fromBranchId', 'name code')
+      .populate('toBranchId', 'name code')
+      .populate('items.productId', 'name useUnit purchaseUnit purchasePricePaise unitsPerPurchase')
+      .session(session);
+    return enrichTransferDoc(ctx, populated || transfer);
   });
+}
+
+function enrichTransferDoc(ctx: RequestContext, doc: any) {
+  const obj = typeof doc.toObject === 'function' ? doc.toObject() : { ...doc };
+  let totalDispatchedValuePaise = 0;
+  let totalReceivedValuePaise = 0;
+  let totalShortageValuePaise = 0;
+  let hasReceived = false;
+
+  obj.items = (obj.items || []).map((it: any) => {
+    const prod = it.productId && typeof it.productId === 'object' && 'purchasePricePaise' in it.productId ? it.productId : null;
+    const perUnitPaise = unitCost(prod);
+    const dispatchedValuePaise = Math.round(perUnitPaise * (it.qty || 0));
+    const receivedQty = it.receivedQty;
+    const receivedValuePaise = receivedQty !== undefined && receivedQty !== null ? Math.round(perUnitPaise * receivedQty) : null;
+    const shortageQty = receivedQty !== undefined && receivedQty !== null ? Math.max(0, (it.qty || 0) - receivedQty) : 0;
+    const shortageValuePaise = receivedValuePaise !== null ? Math.max(0, dispatchedValuePaise - receivedValuePaise) : 0;
+
+    totalDispatchedValuePaise += dispatchedValuePaise;
+    if (receivedValuePaise !== null) {
+      hasReceived = true;
+      totalReceivedValuePaise += receivedValuePaise;
+      totalShortageValuePaise += shortageValuePaise;
+    }
+
+    const itemOut: any = {
+      ...it,
+      unit: prod?.useUnit || undefined,
+      shortageQty,
+    };
+    if (!hidesCost(ctx)) {
+      itemOut.unitCostPaise = Math.round(perUnitPaise);
+      itemOut.dispatchedValuePaise = dispatchedValuePaise;
+      itemOut.receivedValuePaise = receivedValuePaise;
+      itemOut.shortageValuePaise = shortageValuePaise;
+    }
+    return itemOut;
+  });
+
+  if (!hidesCost(ctx)) {
+    obj.totalDispatchedValuePaise = totalDispatchedValuePaise;
+    obj.totalReceivedValuePaise = hasReceived ? totalReceivedValuePaise : null;
+    obj.shortageValuePaise = hasReceived ? totalShortageValuePaise : 0;
+    obj.shortagePct =
+      hasReceived && totalDispatchedValuePaise > 0
+        ? Math.round((totalShortageValuePaise * 10000) / totalDispatchedValuePaise) / 100
+        : 0;
+  }
+  return obj;
 }
 
 export async function getTransfers(
@@ -951,15 +1066,82 @@ export async function getTransfers(
   }
   if (filter?.status) query.status = filter.status;
 
-  return Transfer.find(query)
+  const docs = await Transfer.find(query)
     .populate('fromBranchId', 'name code')
     .populate('toBranchId', 'name code')
+    .populate('items.productId', 'name useUnit purchaseUnit purchasePricePaise unitsPerPurchase')
     .sort({ createdAt: -1 });
+  return docs.map((d) => enrichTransferDoc(ctx, d));
 }
 
 // ----------------------------------------------------
 // Stock Audits
 // ----------------------------------------------------
+
+async function applyAuditApproval(
+  businessId: Types.ObjectId,
+  userId: Types.ObjectId,
+  actorRole: RequestContext['role'],
+  audit: any,
+  session: any
+) {
+  const businessDate = getBusinessDate();
+  for (const line of audit.lines) {
+    if (line.countedQty !== undefined && line.countedQty !== line.systemQty) {
+      const delta = line.countedQty - line.systemQty;
+
+      await StockBalance.findOneAndUpdate(
+        {
+          businessId,
+          branchId: audit.branchId,
+          productId: line.productId,
+          pool: audit.pool,
+        },
+        {
+          $inc: { qty: delta },
+          $set: { lastMovementAt: new Date() },
+        },
+        { upsert: true, session }
+      );
+
+      await StockMovement.create(
+        [
+          {
+            businessId,
+            branchId: audit.branchId,
+            productId: line.productId,
+            pool: audit.pool,
+            type: 'audit',
+            qty: delta,
+            costPaise: Math.round(unitCost(await Product.findOne({ _id: line.productId, businessId }).session(session)) * Math.abs(delta)),
+            refType: 'stockAudit',
+            refId: audit._id,
+            reason: 'Audit discrepancy correction',
+            businessDate,
+            createdBy: userId,
+            updatedBy: userId,
+          },
+        ],
+        { session }
+      );
+    }
+  }
+
+  audit.status = 'approved';
+  (audit as any).updatedBy = userId;
+  await audit.save({ session });
+
+  await logAction({
+    businessId,
+    branchId: audit.branchId,
+    actorId: userId,
+    actorRole,
+    action: 'stock_audit.approved',
+    targetType: 'stockAudit',
+    targetId: audit._id,
+    session,
+  });
+}
 
 export async function createStockAudit(
   ctx: RequestContext,
@@ -970,14 +1152,31 @@ export async function createStockAudit(
     throw new AppError(400, ErrorCode.TENANT_SCOPE_MISSING, 'Business context missing');
   }
   const businessId = toObjectId(ctx.businessId);
+  const brId = toObjectId(branchId);
   const userId = toObjectId(ctx.userId);
 
   assertManages(ctx, branchId, 'stock audit');
+
+  // P1-7: Allow one open stock count per pool per branch
+  const existingOpen = await StockAudit.exists({
+    businessId,
+    branchId: brId,
+    pool: input.pool,
+    status: { $in: ['counting', 'submitted'] },
+  });
+  if (existingOpen) {
+    throw new AppError(
+      409,
+      ErrorCode.INVALID_TRANSITION,
+      `An open ${input.pool} stock count already exists for this branch; approve it before starting another`
+    );
+  }
+
   const types = input.pool === 'retail' ? ['retail', 'both'] : ['consumable', 'both'];
   const products = await Product.find({ businessId, active: true, type: { $in: types } }).sort({ name: 1 });
   const balances = await StockBalance.find({
     businessId,
-    branchId: toObjectId(branchId),
+    branchId: brId,
     pool: input.pool,
   });
 
@@ -991,7 +1190,7 @@ export async function createStockAudit(
 
   const audit = await StockAudit.create({
     businessId,
-    branchId: toObjectId(branchId),
+    branchId: brId,
     pool: input.pool,
     status: 'counting',
     lines,
@@ -1001,7 +1200,7 @@ export async function createStockAudit(
 
   await logAction({
     businessId,
-    branchId: toObjectId(branchId),
+    branchId: brId,
     actorId: userId,
     actorRole: ctx.role,
     action: 'stock_audit.created',
@@ -1024,43 +1223,51 @@ export async function updateStockAuditCounts(
   const businessId = toObjectId(ctx.businessId);
   const userId = toObjectId(ctx.userId);
 
-  const audit = await StockAudit.findOne({ _id: toObjectId(auditId), businessId });
-  if (!audit) {
-    throw new AppError(404, ErrorCode.RESOURCE_NOT_FOUND, 'Stock audit not found');
-  }
-
-  assertManages(ctx, audit.branchId, 'stock audit');
-  if (audit.status === 'approved') {
-    throw new AppError(422, ErrorCode.INVALID_TRANSITION, 'Cannot modify counts of an approved audit');
-  }
-
-  const countMap = new Map(input.lines.map((l) => [l.productId.toString(), l.countedQty]));
-  const onSheet = new Set(audit.lines.map((l) => l.productId.toString()));
-  if ([...countMap.keys()].some((id) => !onSheet.has(id))) {
-    throw new AppError(422, ErrorCode.VALIDATION_ERROR, 'A counted product is not on this count sheet');
-  }
-
-  for (const line of audit.lines) {
-    if (countMap.has(line.productId.toString())) {
-      line.countedQty = countMap.get(line.productId.toString());
+  return withTransaction(async (session) => {
+    const audit = await StockAudit.findOne({ _id: toObjectId(auditId), businessId }).session(session);
+    if (!audit) {
+      throw new AppError(404, ErrorCode.RESOURCE_NOT_FOUND, 'Stock audit not found');
     }
-  }
 
-  audit.status = 'submitted';
-  (audit as any).updatedBy = userId;
-  await audit.save();
+    assertManages(ctx, audit.branchId, 'stock audit');
+    if (audit.status === 'approved') {
+      throw new AppError(422, ErrorCode.INVALID_TRANSITION, 'Cannot modify counts of an approved audit');
+    }
 
-  await logAction({
-    businessId,
-    branchId: audit.branchId,
-    actorId: userId,
-    actorRole: ctx.role,
-    action: 'stock_audit.counts_submitted',
-    targetType: 'stockAudit',
-    targetId: audit._id,
+    const countMap = new Map(input.lines.map((l) => [l.productId.toString(), l.countedQty]));
+    const onSheet = new Set(audit.lines.map((l) => l.productId.toString()));
+    if ([...countMap.keys()].some((id) => !onSheet.has(id))) {
+      throw new AppError(422, ErrorCode.VALIDATION_ERROR, 'A counted product is not on this count sheet');
+    }
+
+    for (const line of audit.lines) {
+      if (countMap.has(line.productId.toString())) {
+        line.countedQty = countMap.get(line.productId.toString());
+      }
+    }
+
+    audit.status = 'submitted';
+    (audit as any).updatedBy = userId;
+    await audit.save({ session });
+
+    await logAction({
+      businessId,
+      branchId: audit.branchId,
+      actorId: userId,
+      actorRole: ctx.role,
+      action: 'stock_audit.counts_submitted',
+      targetType: 'stockAudit',
+      targetId: audit._id,
+      session,
+    });
+
+    // P2-8: Auto-approve stock counts submitted by the business owner
+    if (ctx.role === 'owner') {
+      await applyAuditApproval(businessId, userId, ctx.role, audit, session);
+    }
+
+    return audit;
   });
-
-  return audit;
 }
 
 export async function approveStockAudit(
@@ -1084,64 +1291,7 @@ export async function approveStockAudit(
       throw new AppError(422, ErrorCode.INVALID_TRANSITION, `Cannot approve an audit that is ${audit.status}`);
     }
 
-    const businessDate = getBusinessDate();
-
-    for (const line of audit.lines) {
-      if (line.countedQty !== undefined && line.countedQty !== line.systemQty) {
-        const delta = line.countedQty - line.systemQty;
-
-        await StockBalance.findOneAndUpdate(
-          {
-            businessId,
-            branchId: audit.branchId,
-            productId: line.productId,
-            pool: audit.pool,
-          },
-          // Apply the variance (not an absolute value) so sales after the count still count
-          {
-            $inc: { qty: delta },
-            $set: { lastMovementAt: new Date() },
-          },
-          { upsert: true, session }
-        );
-
-        await StockMovement.create(
-          [
-            {
-              businessId,
-              branchId: audit.branchId,
-              productId: line.productId,
-              pool: audit.pool,
-              type: 'audit',
-              qty: delta,
-              costPaise: Math.round(unitCost(await Product.findOne({ _id: line.productId, businessId }).session(session)) * Math.abs(delta)),
-              refType: 'stockAudit',
-              refId: audit._id,
-              reason: 'Audit discrepancy correction',
-              businessDate,
-              createdBy: userId,
-              updatedBy: userId,
-            },
-          ],
-          { session }
-        );
-      }
-    }
-
-    audit.status = 'approved';
-    (audit as any).updatedBy = userId;
-    await audit.save({ session });
-
-    await logAction({
-      businessId,
-      branchId: audit.branchId,
-      actorId: userId,
-      actorRole: ctx.role,
-      action: 'stock_audit.approved',
-      targetType: 'stockAudit',
-      targetId: audit._id,
-    });
-
+    await applyAuditApproval(businessId, userId, ctx.role, audit, session);
     return audit;
   });
 }

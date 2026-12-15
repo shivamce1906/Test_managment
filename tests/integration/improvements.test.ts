@@ -112,7 +112,7 @@ describe('I-04 customer stats under parallel bills', () => {
     expect(results.map((r) => r.status)).toEqual(Array(8).fill(201));
     const c = await Customer.findOne({ _id: w.customer._id, businessId: w.business._id }).lean();
     expect(c!.stats.visits).toBe(8);
-    expect(c!.stats.spendPaise).toBe(8 * 118000);
+    expect(c!.stats.spendPaise).toBe(8 * 100000);
   });
 
   it('two parallel bills each paying the whole wallet: exactly one succeeds', async () => {

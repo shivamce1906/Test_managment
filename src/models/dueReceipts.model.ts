@@ -9,7 +9,7 @@ export interface IDueReceipt extends Document {
   receiptNo: string;
   businessDate: string;
   payments: {
-    mode: 'cash' | 'upi' | 'card';
+    mode: 'cash' | 'upi' | 'card' | 'bank';
     amountPaise: number;
     tenderedPaise?: number;
   }[];
@@ -31,7 +31,7 @@ const dueReceiptSchema = new Schema<IDueReceipt>(
     businessDate: { type: String, required: true },
     payments: [
       {
-        mode: { type: String, enum: ['cash', 'upi', 'card'], required: true },
+        mode: { type: String, enum: ['cash', 'upi', 'card', 'bank'], required: true },
         amountPaise: { type: Number, required: true },
         tenderedPaise: { type: Number },
       },

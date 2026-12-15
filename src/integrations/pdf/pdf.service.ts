@@ -1,6 +1,6 @@
 import { logger } from '../../utils';
 import { s3Adapter } from '../s3/s3.adapter';
-import { renderInvoicePdf } from './invoice.pdf';
+import { renderInvoicePdf, renderCreditNotePdf } from './invoice.pdf';
 
 export class PdfService {
   /**
@@ -9,6 +9,11 @@ export class PdfService {
   async generateInvoicePdf(bill: any, business?: any, branch?: any, format: 'a4' | 'thermal' = 'a4'): Promise<Buffer> {
     logger.debug({ invoiceNo: bill.invoiceNo, format }, 'Generating invoice PDF');
     return renderInvoicePdf(bill, business, branch, format);
+  }
+
+  async generateCreditNotePdf(bill: any, refund: any, business?: any, branch?: any): Promise<Buffer> {
+    logger.debug({ invoiceNo: bill.invoiceNo, creditNoteNo: refund.creditNoteNo }, 'Generating credit note PDF');
+    return renderCreditNotePdf(bill, refund, business, branch);
   }
 
   /**

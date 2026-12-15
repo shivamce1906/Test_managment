@@ -35,6 +35,15 @@ export class BillingController {
     }
   };
 
+  public getBillsSummary = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const result = await this.billingService.getBillsSummary(req.ctx, req.params.branchId, req.query as any);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  };
+
   public collectDueReceipt = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const result = await this.billingService.collectDueReceipt(req.ctx, req.params.branchId, req.body.customerId, req.body.payments);
@@ -99,8 +108,20 @@ export class BillingController {
 
   public refundBill = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      const result = await this.billingService.refundBill(req.ctx, req.params.id, req.body.amountPaise, req.body.mode, req.body.reason);
+      const result = await this.billingService.refundBill(req.ctx, req.params.id, req.body);
       res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  public getCreditNotePdf = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const creditNoteNo = decodeURIComponent(req.params.creditNoteNo);
+      const { pdf } = await this.billingService.getCreditNotePdf(req.ctx, req.params.id, creditNoteNo);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `inline; filename="${creditNoteNo.replace(/\//g, '-')}.pdf"`);
+      res.send(pdf);
     } catch (err) {
       next(err);
     }

@@ -21,6 +21,7 @@ export interface IProduct extends Document {
     branchId: Types.ObjectId;
     qty: number;
   }[];
+  preferredVendorId?: Types.ObjectId;
   active: boolean;
   createdAt: Date;
   updatedAt: Date;
@@ -52,6 +53,7 @@ const productSchema = new Schema<IProduct>(
       ],
       default: [],
     },
+    preferredVendorId: { type: Schema.Types.ObjectId, ref: 'vendors' },
     active: { type: Boolean, default: true, required: true },
   },
   {

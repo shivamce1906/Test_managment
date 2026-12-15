@@ -5,6 +5,7 @@ import {
   reviewRun,
   lockRun,
   markPaid,
+  unmarkPaid,
   generatePayslipsForRun,
   getPayslipPdf,
   getPayrollRuns,
@@ -69,6 +70,15 @@ export class PayrollController {
   public static async markPaid(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const result = await markPaid(req.ctx, req.params.id, req.body);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async unmarkPaid(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const result = await unmarkPaid(req.ctx, req.params.id, req.body);
       res.json(result);
     } catch (err) {
       next(err);

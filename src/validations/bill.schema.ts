@@ -4,6 +4,7 @@ import { objectIdSchema, isoDateSchema } from './common.schema';
 export const billLineInputSchema = z.object({
   kind: z.enum(['service', 'product', 'membership', 'package', 'wallet_topup', 'voucher']),
   refId: objectIdSchema,
+  variantId: objectIdSchema.optional(),
   qty: z.number().int().positive().default(1),
   allowBillDiscount: z.boolean().optional(),
   lineDiscount: z.object({
@@ -36,7 +37,7 @@ export const tipInputSchema = z.object({
 });
 
 export const paymentInputSchema = z.object({
-  mode: z.enum(['cash', 'upi', 'card', 'wallet']),
+  mode: z.enum(['cash', 'upi', 'card', 'wallet', 'bank']),
   amountPaise: z.number().int().positive(),
   ref: z.string().optional(),
   tenderedPaise: z.number().int().nonnegative().optional(), // For cash change calculation
@@ -106,9 +107,22 @@ export const rejectBillSchema = z.object({
 });
 
 export const refundBillSchema = z.object({
-  amountPaise: z.number().int().positive('Refund amount must be positive'),
-  mode: z.enum(['cash', 'upi', 'card']),
+  amountPaise: z.number().int().positive('Refund amount must be positive').optional(),
+  lines: z.array(z.object({
+    lineId: objectIdSchema,
+    qty: z.number().int().positive('Refund quantity must be positive'),
+    restock: z.boolean().optional(),
+  })).min(1).optional(),
+  mode: z.enum(['cash', 'upi', 'card', 'bank', 'wallet']),
   reason: z.string().min(1, 'Refund reason is mandatory'),
+}).refine((r) => Boolean(r.lines?.length || r.amountPaise), {
+  message: 'Provide refund lines or amountPaise',
+  path: ['amountPaise'],
+});
+
+export const billsSummaryQuerySchema = z.object({
+  from: isoDateSchema.optional(),
+  to: isoDateSchema.optional(),
 });
 
 export const createDueReceiptSchema = z.object({

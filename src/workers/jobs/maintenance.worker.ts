@@ -60,11 +60,13 @@ export function createRecurringExpenseWorker(): Worker {
       }).setOptions({ skipTenantScope: true });
 
       for (const rule of activeRules) {
-        // Check if expense already posted for this month
+        // Check if non-deleted expense already posted for this rule or category this month
         const existing = await Expense.findOne({
           businessId: rule.businessId,
-          recurringId: rule._id,
+          branchId: rule.branchId,
+          deletedAt: null,
           businessDate: { $regex: `^${currentMonthPrefix}` },
+          $or: [{ recurringId: rule._id }, { category: rule.category }],
         });
 
         if (existing) continue;

@@ -40,6 +40,7 @@ import { auditService } from './audit.service';
 import { notificationService } from './notification.service';
 import { computeBill, ComputeBillInput, ComputeLineItem } from './billing.compute';
 import { marketingOfferService } from './marketingOffer.service';
+import { sendGiftVoucherMessage } from './whatsapp.service';
 import { pdfService } from '../integrations';
 
 /** Statuses whose effects (stock, wallet, dues, stats, summary) have been applied. */
@@ -61,16 +62,33 @@ function assertNotOwnRequest(ctx: RequestContext, bill: { approval?: { requested
 
 const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
 
-/** A locked or paid payroll month has paid out this bill's commission: the bill is frozen. */
-async function assertPayrollOpen(bill: { businessId: Types.ObjectId; branchId: Types.ObjectId; businessDate: string }, session: ClientSession): Promise<void> {
-  const locked = await PayrollRun.exists({
+/** A locked or paid payroll month has paid out included bills' commission: those bills are frozen. */
+async function assertPayrollOpen(
+  bill: { businessId: Types.ObjectId; branchId: Types.ObjectId; businessDate: string; payrollRunId?: Types.ObjectId; createdAt?: Date },
+  session: ClientSession
+): Promise<void> {
+  if (bill.payrollRunId) {
+    const run = await PayrollRun.findOne({
+      _id: bill.payrollRunId,
+      businessId: bill.businessId,
+      status: { $in: ['locked', 'paid'] },
+    })
+      .select('month')
+      .session(session);
+    if (run) {
+      throw new AppError(409, 'PAYROLL_LOCKED', `Payroll for ${run.month} is locked; this bill can no longer be changed (refunds are still possible)`);
+    }
+  }
+  const lockedRun = await PayrollRun.findOne({
     businessId: bill.businessId,
     branchId: bill.branchId,
     month: bill.businessDate.slice(0, 7),
     status: { $in: ['locked', 'paid'] },
-  }).session(session);
-  if (locked) {
-    throw new AppError(409, 'PAYROLL_LOCKED', `Payroll for ${bill.businessDate.slice(0, 7)} is locked; this bill can no longer be changed (refunds are still possible)`);
+  })
+    .select('month lockedAt')
+    .session(session);
+  if (lockedRun && (!lockedRun.lockedAt || !bill.createdAt || bill.createdAt <= lockedRun.lockedAt)) {
+    throw new AppError(409, 'PAYROLL_LOCKED', `Payroll for ${lockedRun.month} is locked; this bill can no longer be changed (refunds are still possible)`);
   }
 }
 
@@ -187,6 +205,22 @@ export class BillingService {
     return `${invoicePrefix}/${fy}/RCP-${String(counter.seq).padStart(6, '0')}`;
   }
 
+  async getNextCreditNoteNumber(
+    businessId: Types.ObjectId,
+    branchId: Types.ObjectId,
+    invoicePrefix: string,
+    fy: string,
+    session?: ClientSession
+  ): Promise<string> {
+    const counterKey = `${businessId}:${branchId}:cn:${fy}`;
+    const counter = await Counter.findByIdAndUpdate(
+      counterKey,
+      { $inc: { seq: 1 } },
+      { upsert: true, new: true, session }
+    );
+    return `${invoicePrefix}/${fy}/CN-${String(counter.seq).padStart(6, '0')}`;
+  }
+
   /**
    * Previews a bill: the same validation and maths as saving it, without saving anything.
    */
@@ -208,7 +242,10 @@ export class BillingService {
     }
 
     const prepared = await this.prepareDraft(ctx, business, branchId, customer, draft, undefined, { preview: true });
-    const payablePaise = prepared.computed.totals.totalPaise + prepared.computed.totals.totalTipsPaise + prepared.collectTotalPaise;
+    const payablePaise =
+      Math.max(0, prepared.computed.totals.totalPaise - (prepared.computed.totals.voucherAppliedPaise || 0)) +
+      prepared.computed.totals.totalTipsPaise +
+      prepared.collectTotalPaise;
 
     return {
       payablePaise,
@@ -271,7 +308,8 @@ export class BillingService {
     businessId: Types.ObjectId,
     branchId: Types.ObjectId,
     rawLines: any[],
-    session?: ClientSession
+    session?: ClientSession,
+    sacCode: string = '9983'
   ): Promise<ComputeLineItem[]> {
     const inputLines: ComputeLineItem[] = [];
 
@@ -296,7 +334,20 @@ export class BillingService {
         if (bp && bp.active === false) {
           throw new AppError(422, 'SERVICE_UNAVAILABLE', `${svc.name} is not offered in this branch`);
         }
-        const unitPricePaise = bp && bp.pricePaise != null ? bp.pricePaise : svc.basePricePaise;
+        let unitPricePaise = bp && bp.pricePaise != null ? bp.pricePaise : svc.basePricePaise;
+        let variantId: Types.ObjectId | undefined;
+        let variantName: string | undefined;
+        let lineName = svc.name;
+        if (raw.variantId) {
+          const variant = ((svc as any).variants || []).find((v: any) => v._id?.toString() === String(raw.variantId) && v.active !== false);
+          if (!variant) {
+            throw new AppError(404, 'NOT_FOUND', `Service variant ${raw.variantId} not found or inactive`);
+          }
+          variantId = variant._id;
+          variantName = variant.name;
+          unitPricePaise = variant.pricePaise;
+          lineName = `${svc.name} — ${variant.name}`;
+        }
         const serviceRule = svc.commission?.type ? svc.commission : undefined;
 
         const staff = (raw.staff || []).map((st: any) => {
@@ -318,8 +369,10 @@ export class BillingService {
           _id: raw._id ? toObjectId(raw._id) : new Types.ObjectId(),
           kind: 'service',
           refId,
-          name: svc.name,
-          hsnSac: '9983',
+          variantId,
+          variantName,
+          name: lineName,
+          hsnSac: sacCode,
           qty: raw.qty || 1,
           unitPricePaise,
           allowBillDiscount: raw.allowBillDiscount,
@@ -337,7 +390,10 @@ export class BillingService {
           throw new AppError(422, 'VALIDATION_ERROR', `${prod.name} is a consumable and cannot be sold`);
         }
 
-        const unitPricePaise = prod.sellingPricePaise || prod.mrpPaise || 0;
+        const unitPricePaise = prod.sellingPricePaise ?? prod.mrpPaise ?? 0;
+        if (prod.mrpPaise !== undefined && prod.mrpPaise !== null && unitPricePaise > prod.mrpPaise) {
+          throw new AppError(422, 'VALIDATION_ERROR', `${prod.name} selling price cannot exceed MRP`);
+        }
         const staff = (raw.staff || []).map((st: any) => {
           const doc = staffOf(st);
           return { staffId: doc._id, name: doc.name, splitBps: st.splitBps || 10000, productBps: doc.commission?.productBps || 0 };
@@ -351,6 +407,7 @@ export class BillingService {
           hsnSac: prod.hsn || '3305',
           qty: raw.qty || 1,
           unitPricePaise,
+          mrpPaise: prod.mrpPaise,
           allowBillDiscount: raw.allowBillDiscount,
           lineDiscount: raw.lineDiscount,
           staff,
@@ -359,6 +416,16 @@ export class BillingService {
       } else if (raw.kind === 'membership' || raw.kind === 'package' || raw.kind === 'wallet_topup' || raw.kind === 'voucher') {
         const plan = await Plan.findOne({ _id: refId, businessId, active: true }).session(session || null);
         if (!plan) throw new AppError(404, 'NOT_FOUND', `Plan ${raw.refId} not found`);
+
+        const staff = (raw.staff || []).map((st: any) => {
+          const doc = staffOf(st);
+          return {
+            staffId: doc._id,
+            name: doc.name,
+            splitBps: st.splitBps || 10000,
+            planSaleBps: (doc.commission as any)?.planSaleBps || 0,
+          };
+        });
 
         inputLines.push({
           _id: raw._id ? toObjectId(raw._id) : new Types.ObjectId(),
@@ -369,6 +436,8 @@ export class BillingService {
           unitPricePaise: plan.pricePaise,
           allowBillDiscount: raw.allowBillDiscount,
           lineDiscount: raw.lineDiscount,
+          staff,
+          planRule: (plan as any).saleCommission?.type ? (plan as any).saleCommission : undefined,
         });
       }
     }
@@ -400,7 +469,7 @@ export class BillingService {
     offer: { offerId?: Types.ObjectId; code: string; campaignId?: Types.ObjectId; title?: string } | null;
   }> {
     const businessId = toObjectId(business._id);
-    const inputLines = await this.resolveInputLines(businessId, branchId, draft.lines, session);
+    const inputLines = await this.resolveInputLines(businessId, branchId, draft.lines, session, business.gst?.sac || '9983');
 
     // Staff splits on a line must add up to 100 %
     for (const l of inputLines) {
@@ -424,33 +493,77 @@ export class BillingService {
       }
     };
     const redemptions: any[] = [];
+    // Same-bill membership lines also grant membership discounts on this bill (P2-1)
+    const sameBillMembershipLines = inputLines.filter((l) => l.kind === 'membership');
+    for (const ml of sameBillMembershipLines) {
+      const plan = await Plan.findOne({ _id: ml.refId, businessId }).session(session || null);
+      if (plan?.type === 'membership') {
+        const scope = (plan.branchScope || []).map(String);
+        if (scope.length === 0 || scope.includes(branchId.toString())) {
+          redemptions.push({
+            kind: 'membership',
+            refId: plan._id,
+            membershipDiscountBps: plan.membership?.serviceDiscountBps || 0,
+            membershipProductDiscountBps: plan.membership?.productDiscountBps || 0,
+            amountPaise: 0,
+          });
+        }
+      }
+    }
+
+    const sameBillPackageUsed = new Map<string, number>();
     for (const red of draft.redemptions || []) {
       if (red.kind === 'package') {
+        const lineIdx = red.lineId !== undefined ? Number(red.lineId) : 0;
+        const targetLine = inputLines[lineIdx];
+        if (!targetLine) throw new AppError(422, 'NO_SESSIONS_LEFT', 'Invalid lineId for package redemption');
+
         const plan = await CustomerPlan.findOne({
           _id: toObjectId(red.refId),
           businessId,
           customerId: customer._id,
           status: 'active',
         }).session(session || null);
-        if (!plan) throw new AppError(422, 'PLAN_INACTIVE', 'Package plan not found or inactive');
-        assertUsable(plan, 'This package');
 
-        const lineIdx = red.lineId !== undefined ? Number(red.lineId) : 0;
-        const targetLine = inputLines[lineIdx];
-        if (!targetLine) throw new AppError(422, 'NO_SESSIONS_LEFT', 'Invalid lineId for package redemption');
-
-        const sessionEntry = (plan.sessions || []).find((x) => x.serviceId.equals(targetLine.refId));
-        if (!sessionEntry || sessionEntry.used >= sessionEntry.total) {
-          throw new AppError(422, 'NO_SESSIONS_LEFT', 'No package sessions remaining for this service');
+        if (plan) {
+          assertUsable(plan, 'This package');
+          const sessionEntry = (plan.sessions || []).find((x) => x.serviceId.equals(targetLine.refId));
+          if (!sessionEntry || sessionEntry.used >= sessionEntry.total) {
+            throw new AppError(422, 'NO_SESSIONS_LEFT', 'No package sessions remaining for this service');
+          }
+          redemptions.push({
+            kind: 'package',
+            refId: plan._id,
+            lineId: targetLine._id,
+            amountPaise: targetLine.unitPricePaise * targetLine.qty,
+            perSessionValuePaise: sessionEntry.perSessionValuePaise,
+          });
+        } else {
+          // J-4: Allow redeeming from a package purchased on the same bill (refId = Plan._id)
+          const sameBillPkgLine = inputLines.find((l) => l.kind === 'package' && l.refId.toString() === String(red.refId));
+          const pkgPlan = sameBillPkgLine
+            ? await Plan.findOne({ _id: sameBillPkgLine.refId, businessId, type: 'package', active: true }).session(session || null)
+            : null;
+          if (!pkgPlan) throw new AppError(422, 'PLAN_INACTIVE', 'Package plan not found or inactive');
+          const scope = (pkgPlan.branchScope || []).map(String);
+          if (scope.length > 0 && !scope.includes(branchId.toString())) {
+            throw new AppError(422, 'PLAN_OUT_OF_SCOPE', 'This package cannot be used in this branch');
+          }
+          const item = (pkgPlan.package?.items || []).find((x) => x.serviceId.equals(targetLine.refId));
+          const key = `${pkgPlan._id}:${targetLine.refId}`;
+          const alreadyClaimed = sameBillPackageUsed.get(key) || 0;
+          if (!item || alreadyClaimed >= item.sessions) {
+            throw new AppError(422, 'NO_SESSIONS_LEFT', 'No package sessions remaining for this service');
+          }
+          sameBillPackageUsed.set(key, alreadyClaimed + 1);
+          redemptions.push({
+            kind: 'package',
+            refId: pkgPlan._id,
+            lineId: targetLine._id,
+            amountPaise: targetLine.unitPricePaise * targetLine.qty,
+            perSessionValuePaise: Math.round(pkgPlan.pricePaise / item.sessions),
+          });
         }
-
-        redemptions.push({
-          kind: 'package',
-          refId: plan._id,
-          lineId: targetLine._id,
-          amountPaise: targetLine.unitPricePaise * targetLine.qty,
-          perSessionValuePaise: sessionEntry.perSessionValuePaise,
-        });
       } else if (red.kind === 'membership') {
         const plan = await CustomerPlan.findOne({
           _id: toObjectId(red.refId),
@@ -465,6 +578,7 @@ export class BillingService {
           kind: 'membership',
           refId: plan._id,
           membershipDiscountBps: plan.planSnap?.membership?.serviceDiscountBps || 0,
+          membershipProductDiscountBps: plan.planSnap?.membership?.productDiscountBps || 0,
           amountPaise: 0,
         });
       } else if (red.kind === 'voucher') {
@@ -540,11 +654,12 @@ export class BillingService {
       payments,
       gstApplied: business.gst.enabled,
       businessGstBps: business.gst.rateBps || 1800,
+      pricesInclusive: Boolean(business.gst.pricesInclusive),
       offerDiscountPaise,
     });
 
-    // Payments cover the bill (total + tips) and any dues collected with it; never more
-    const payablePaise = computed.totals.totalPaise + computed.totals.totalTipsPaise;
+    // Payments cover the bill (total - voucher applied + tips) and any dues collected with it; never more
+    const payablePaise = Math.max(0, computed.totals.totalPaise - (computed.totals.voucherAppliedPaise || 0)) + computed.totals.totalTipsPaise;
     const paidPaise = sum(payments.map((p: any) => p.amountPaise));
     // A preview reports payablePaise instead of rejecting a payment split that is still being typed
     if (!opts.allowOverpay && !opts.preview && paidPaise > payablePaise + collectTotalPaise) {
@@ -649,6 +764,9 @@ export class BillingService {
     }
 
     await this.alertOwnerOnBigDiscount(ctx, bill).catch((err) => logger.warn({ err }, 'Owner discount alert failed'));
+    if (['paid', 'partly_paid'].includes(bill.status) && bill.lines.some((l) => l.kind === 'voucher')) {
+      sendGiftVoucherMessage(bill._id).catch((err) => logger.warn({ err }, 'Gift voucher WhatsApp failed'));
+    }
     return bill;
   }
 
@@ -690,16 +808,24 @@ export class BillingService {
       });
     }
     if (draft.billedByStaffId) {
-      // Branch login: a receptionist of this branch. Owner/manager: any active staff of the business.
+      // Branch login: active staff of this branch permitted to bill. Owner/manager: any active staff of the business.
       const billedBy = await Staff.findOne({
         _id: toObjectId(draft.billedByStaffId),
         businessId,
         status: 'active',
-        ...(ctx.role === 'branch' ? { branchId, designation: 'receptionist' } : {}),
+        ...(ctx.role === 'branch'
+          ? {
+              branchId,
+              $or: [
+                { 'permissions.canBill': true },
+                { 'permissions.canBill': { $ne: false }, designation: { $in: ['receptionist', 'manager'] } },
+              ],
+            }
+          : {}),
       }).session(session);
       if (!billedBy) {
-        throw new AppError(400, 'VALIDATION_ERROR', 'Billed by must be an active receptionist of this branch', {
-          fields: { billedByStaffId: 'Not an active receptionist of this branch' },
+        throw new AppError(400, 'VALIDATION_ERROR', 'Billed by must be an active staff member permitted to bill at this branch', {
+          fields: { billedByStaffId: 'Not permitted to bill at this branch' },
         });
       }
       billedByStaffId = billedBy._id;
@@ -854,70 +980,9 @@ export class BillingService {
     // 0. Offer use and campaign conversion count only once the bill takes effect (paid or approved)
     await this.countOfferUse(businessId, bill, 1, session);
 
-    // 1. Consume package sessions (re-checked here: two bills racing for the last session conflict
-    // on this document, the transaction retries, and the loser gets NO_SESSIONS_LEFT)
-    for (const red of bill.redemptions) {
-      if (red.kind === 'package') {
-        const line = bill.lines.find((l) => l._id && red.lineId && l._id.equals(red.lineId));
-        const plan = line && (await CustomerPlan.findOne({ _id: red.refId, businessId }).session(session || null));
-        const entry = plan?.sessions?.find((x) => x.serviceId.equals(line!.refId));
-        if (!plan || !entry || entry.used >= entry.total) {
-          throw new AppError(422, 'NO_SESSIONS_LEFT', 'No package sessions remaining for this service');
-        }
-        entry.used += 1;
-        if (plan.sessions!.every((x) => x.used >= x.total)) plan.status = 'used_up';
-        plan.log.push({ action: 'redeem', at: new Date(), by: actorId, detail: { billId: bill._id, serviceId: line!.refId } });
-        await plan.save({ session });
-      } else if (red.kind === 'voucher') {
-        const res = await CustomerPlan.updateOne(
-          { _id: red.refId, businessId, status: 'active' },
-          { $set: { status: 'used_up' }, $push: { log: { action: 'redeem', at: new Date(), by: actorId, detail: { billId: bill._id } } } },
-          { session }
-        );
-        if (res.modifiedCount === 0) throw new AppError(422, 'PLAN_INACTIVE', 'This voucher has already been used');
-      } else if (red.kind === 'loyalty') {
-        if (red.points) {
-          customer.loyaltyPoints = Math.max(0, customer.loyaltyPoints - red.points);
-          await new LoyaltyLedger({
-            businessId,
-            customerId: customer._id,
-            type: 'redeem',
-            points: -red.points,
-            billId: bill._id,
-            balanceAfter: customer.loyaltyPoints,
-          }).save({ session });
-        }
-      }
-    }
-
-    // 2. Post wallet payment deduction
-    const walletPayment = bill.payments.find((p) => p.mode === 'wallet');
-    if (walletPayment && walletPayment.amountPaise > 0) {
-      // Conditional decrement
-      const res = await Customer.updateOne(
-        { _id: customer._id, businessId, walletBalancePaise: { $gte: walletPayment.amountPaise } },
-        { $inc: { walletBalancePaise: -walletPayment.amountPaise } },
-        { session }
-      );
-      if (res.matchedCount === 0) {
-        throw new AppError(422, 'INSUFFICIENT_WALLET', 'Insufficient wallet balance for redemption');
-      }
-
-      customer.walletBalancePaise -= walletPayment.amountPaise;
-      markCounterSaved(customer, 'walletBalancePaise', -walletPayment.amountPaise); // already in the database
-
-      await new WalletLedger({
-        businessId,
-        customerId: customer._id,
-        branchId,
-        type: 'redeem',
-        amountPaise: -walletPayment.amountPaise,
-        billId: bill._id,
-        balanceAfterPaise: customer.walletBalancePaise,
-      }).save({ session });
-    }
-
-    // 3. Process sold lines (memberships, packages, wallet top-ups, vouchers)
+    // 1. Process sold lines first (so same-bill package redemptions in Step 2 find the newly created CustomerPlan)
+    const soldPlansByPlanId = new Map<string, any>();
+    let linesMutated = false;
     for (const l of bill.lines) {
       if (l.kind === 'membership' || l.kind === 'package' || l.kind === 'voucher') {
         const plan = await Plan.findOne({ _id: l.refId, businessId }).session(session || null);
@@ -929,6 +994,8 @@ export class BillingService {
             do {
               voucherCode = 'GV-' + Array.from({ length: 8 }, () => alphabet[parseInt(generateRandomToken(1), 16) % alphabet.length]).join('');
             } while (await CustomerPlan.exists({ businessId, voucherCode }).session(session || null));
+            (l as any).voucherCodes = [voucherCode];
+            linesMutated = true;
           }
 
           const customerPlan = new CustomerPlan({
@@ -961,6 +1028,9 @@ export class BillingService {
             ],
           });
           await customerPlan.save({ session });
+          if (l.kind === 'package') {
+            soldPlansByPlanId.set(plan._id.toString(), customerPlan);
+          }
         }
       } else if (l.kind === 'wallet_topup') {
         const plan = await Plan.findOne({ _id: l.refId, businessId }).session(session || null);
@@ -968,16 +1038,14 @@ export class BillingService {
         const paidPaise = l.unitPricePaise;
         const bonusPaise = Math.max(0, creditPaise - paidPaise);
 
-        // Add to customer wallet balance
         customer.walletBalancePaise += creditPaise;
         await Customer.updateOne(
           { _id: customer._id, businessId },
           { $inc: { walletBalancePaise: creditPaise } },
           { session }
         );
-        markCounterSaved(customer, 'walletBalancePaise', creditPaise); // already in the database
+        markCounterSaved(customer, 'walletBalancePaise', creditPaise);
 
-        // Post topup ledger
         await new WalletLedger({
           businessId,
           customerId: customer._id,
@@ -988,7 +1056,6 @@ export class BillingService {
           balanceAfterPaise: customer.walletBalancePaise - bonusPaise,
         }).save({ session });
 
-        // Post bonus ledger if any
         if (bonusPaise > 0) {
           await new WalletLedger({
             businessId,
@@ -1001,7 +1068,6 @@ export class BillingService {
           }).save({ session });
         }
       } else if (l.kind === 'product') {
-        // Retail product stock deduction, at purchase cost (for margin reports)
         const prod = await Product.findOne({ _id: l.refId, businessId }).select('purchasePricePaise unitsPerPurchase type').session(session || null);
         const unitCost = prod ? (prod.purchasePricePaise || 0) / (prod.unitsPerPurchase || 1) : 0;
         const poolsToDeduct: ('retail' | 'consumable')[] =
@@ -1028,7 +1094,6 @@ export class BillingService {
           );
         }
       } else if (l.kind === 'service' && l.consumablesUsed) {
-        // Auto-deduct consumables used in service (BR-07)
         for (const c of l.consumablesUsed) {
           const cProd = await Product.findOne({ _id: c.productId, businessId }).select('type').session(session || null);
           const poolsToDeduct: ('consumable' | 'retail')[] =
@@ -1056,6 +1121,78 @@ export class BillingService {
           }
         }
       }
+    }
+
+    // 2. Consume package sessions, vouchers, and loyalty points
+    let redemptionsMutated = false;
+    for (const red of bill.redemptions) {
+      if (red.kind === 'package') {
+        const line = bill.lines.find((l) => l._id && red.lineId && l._id.equals(red.lineId));
+        let plan = line ? await CustomerPlan.findOne({ _id: red.refId, businessId }).session(session || null) : null;
+        if (!plan && line && soldPlansByPlanId.has(red.refId.toString())) {
+          plan = soldPlansByPlanId.get(red.refId.toString());
+          if (plan) {
+            red.refId = plan._id;
+            redemptionsMutated = true;
+          }
+        }
+        const entry = plan?.sessions?.find((x: any) => x.serviceId.equals(line!.refId));
+        if (!plan || !entry || entry.used >= entry.total) {
+          throw new AppError(422, 'NO_SESSIONS_LEFT', 'No package sessions remaining for this service');
+        }
+        entry.used += 1;
+        if (plan.sessions!.every((x: any) => x.used >= x.total)) plan.status = 'used_up';
+        plan.log.push({ action: 'redeem', at: new Date(), by: actorId, detail: { billId: bill._id, serviceId: line!.refId } });
+        await plan.save({ session });
+      } else if (red.kind === 'voucher') {
+        const res = await CustomerPlan.updateOne(
+          { _id: red.refId, businessId, status: 'active' },
+          { $set: { status: 'used_up' }, $push: { log: { action: 'redeem', at: new Date(), by: actorId, detail: { billId: bill._id } } } },
+          { session }
+        );
+        if (res.modifiedCount === 0) throw new AppError(422, 'PLAN_INACTIVE', 'This voucher has already been used');
+      } else if (red.kind === 'loyalty') {
+        if (red.points) {
+          customer.loyaltyPoints = Math.max(0, customer.loyaltyPoints - red.points);
+          await new LoyaltyLedger({
+            businessId,
+            customerId: customer._id,
+            type: 'redeem',
+            points: -red.points,
+            billId: bill._id,
+            balanceAfter: customer.loyaltyPoints,
+          }).save({ session });
+        }
+      }
+    }
+    if (linesMutated || redemptionsMutated) {
+      await bill.save({ session });
+    }
+
+    // 3. Post wallet payment deduction
+    const walletPayment = bill.payments.find((p) => p.mode === 'wallet');
+    if (walletPayment && walletPayment.amountPaise > 0) {
+      const res = await Customer.updateOne(
+        { _id: customer._id, businessId, walletBalancePaise: { $gte: walletPayment.amountPaise } },
+        { $inc: { walletBalancePaise: -walletPayment.amountPaise } },
+        { session }
+      );
+      if (res.matchedCount === 0) {
+        throw new AppError(422, 'INSUFFICIENT_WALLET', 'Insufficient wallet balance for redemption');
+      }
+
+      customer.walletBalancePaise -= walletPayment.amountPaise;
+      markCounterSaved(customer, 'walletBalancePaise', -walletPayment.amountPaise);
+
+      await new WalletLedger({
+        businessId,
+        customerId: customer._id,
+        branchId,
+        type: 'redeem',
+        amountPaise: -walletPayment.amountPaise,
+        billId: bill._id,
+        balanceAfterPaise: customer.walletBalancePaise,
+      }).save({ session });
     }
 
     // 4. Handle due amount
@@ -1122,12 +1259,18 @@ export class BillingService {
       );
     }
 
-    // 7. Update customer statistics
-    customer.stats.visits += 1;
-    customer.stats.spendPaise += bill.totals.totalPaise;
-    customer.stats.lastVisit = businessDate;
-    if (!customer.stats.firstVisit) {
-      customer.stats.firstVisit = businessDate;
+    // 7. Update customer statistics (visits & ex-GST earned spend exclude prepaid liability purchases)
+    const hasVisitLine = bill.lines.some((l) => l.kind === 'service' || l.kind === 'product');
+    const earnedSpendPaise = bill.totals.recognizedRevenuePaise ?? bill.totals.taxablePaise;
+    if (hasVisitLine) {
+      customer.stats.visits += 1;
+      customer.stats.lastVisit = businessDate;
+      if (!customer.stats.firstVisit) {
+        customer.stats.firstVisit = businessDate;
+      }
+    }
+    if (earnedSpendPaise > 0) {
+      customer.stats.spendPaise += earnedSpendPaise;
     }
 
     await persistCustomerChanges(customer, session);
@@ -1142,10 +1285,12 @@ export class BillingService {
     let servicesPaise = 0;
     let productsPaise = 0;
     let plansPaise = 0;
+    let prepaidSoldPaise = 0;
     for (const l of bill.lines) {
-      if (l.kind === 'service') servicesPaise += l.totalPaise;
-      else if (l.kind === 'product') productsPaise += l.totalPaise;
-      else plansPaise += l.totalPaise;
+      if (l.kind === 'service') servicesPaise += (l as any).recognizedRevenuePaise ?? l.taxablePaise;
+      else if (l.kind === 'product') productsPaise += l.taxablePaise;
+      else if (l.kind === 'membership') plansPaise += l.taxablePaise;
+      else prepaidSoldPaise += l.taxablePaise;
     }
 
     await DailySummary.findByIdAndUpdate(
@@ -1159,11 +1304,12 @@ export class BillingService {
         $inc: {
           'sales.grossPaise': bill.totals.grossPaise,
           'sales.discountPaise': bill.totals.discountPaise,
-          'sales.netPaise': bill.totals.taxablePaise,
+          'sales.netPaise': bill.totals.recognizedRevenuePaise ?? bill.totals.taxablePaise,
           'sales.taxPaise': bill.totals.cgstPaise + bill.totals.sgstPaise,
           'sales.servicesPaise': servicesPaise,
           'sales.productsPaise': productsPaise,
           'sales.plansPaise': plansPaise,
+          'sales.prepaidSoldPaise': prepaidSoldPaise,
           'counts.bills': 1,
           tipsPaise: bill.tips.reduce((s, t) => s + t.amountPaise, 0),
           ...collectionsInc,
@@ -1184,7 +1330,7 @@ export class BillingService {
     const businessId = toObjectId(ctx.businessId!);
     const billId = toObjectId(billIdStr);
 
-    return withTransaction(async (session) => {
+    const savedBill = await withTransaction(async (session) => {
       const bill = await Bill.findOne({ _id: billId, businessId }).session(session);
       if (!bill) throw new AppError(404, 'NOT_FOUND', 'Bill not found');
       assertBillScope(ctx, bill);
@@ -1193,6 +1339,7 @@ export class BillingService {
         throw new AppError(422, 'INVALID_TRANSITION', 'Bill is not awaiting approval');
       }
       assertNotOwnRequest(ctx, bill);
+      await assertPayrollOpen(bill, session);
 
       const customer = await Customer.findOne({ _id: bill.customerId, businessId }).session(session);
       if (!customer) throw new AppError(404, 'NOT_FOUND', 'Customer not found');
@@ -1219,6 +1366,11 @@ export class BillingService {
 
       return bill;
     });
+
+    if (savedBill.lines.some((l) => l.kind === 'voucher')) {
+      sendGiftVoucherMessage(savedBill._id).catch((err) => logger.warn({ err }, 'Gift voucher WhatsApp failed'));
+    }
+    return savedBill;
   }
 
   /**
@@ -1275,6 +1427,22 @@ export class BillingService {
     const branchId = bill.branchId;
     await this.countOfferUse(businessId, bill, -1, session);
 
+    // Package sessions and vouchers redeemed on this bill are given back FIRST (so same-bill sold packages return to 0 used before cancellation)
+    for (const red of bill.redemptions) {
+      if (red.kind === 'package') {
+        const line = bill.lines.find((l) => l._id && red.lineId && l._id.equals(red.lineId));
+        const plan = line && (await CustomerPlan.findOne({ _id: red.refId, businessId }).session(session));
+        const entry = plan?.sessions?.find((x) => x.serviceId.equals(line!.refId));
+        if (plan && entry && entry.used > 0) {
+          entry.used -= 1;
+          if (plan.status === 'used_up') plan.status = 'active';
+          await plan.save({ session });
+        }
+      } else if (red.kind === 'voucher') {
+        await CustomerPlan.updateOne({ _id: red.refId, businessId, status: 'used_up' }, { $set: { status: 'active' } }, { session });
+      }
+    }
+
     // Plans sold on this bill: unused ones are cancelled; a used one blocks the reversal
     const soldPlans = await CustomerPlan.find({ businessId, soldBillId: bill._id, status: { $ne: 'cancelled' } }).session(session);
     for (const sp of soldPlans) {
@@ -1304,22 +1472,6 @@ export class BillingService {
         reason: opts.reason,
         balanceAfterPaise: customer.walletBalancePaise,
       }).save({ session });
-    }
-
-    // Package sessions and vouchers redeemed on this bill are given back
-    for (const red of bill.redemptions) {
-      if (red.kind === 'package') {
-        const line = bill.lines.find((l) => l._id && red.lineId && l._id.equals(red.lineId));
-        const plan = line && (await CustomerPlan.findOne({ _id: red.refId, businessId }).session(session));
-        const entry = plan?.sessions?.find((x) => x.serviceId.equals(line!.refId));
-        if (plan && entry && entry.used > 0) {
-          entry.used -= 1;
-          if (plan.status === 'used_up') plan.status = 'active';
-          await plan.save({ session });
-        }
-      } else if (red.kind === 'voucher') {
-        await CustomerPlan.updateOne({ _id: red.refId, businessId, status: 'used_up' }, { $set: { status: 'active' } }, { session });
-      }
     }
 
     // Loyalty: net of points earned and redeemed on this bill goes back
@@ -1355,14 +1507,13 @@ export class BillingService {
 
     // Stock goes back in, at the cost it went out
     const movements = await StockMovement.find({ businessId, refType: 'bill', refId: bill._id, type: { $in: ['sale', 'service_use'] } }).session(session);
-    const reversed = await StockMovement.find({ businessId, refType: 'bill', refId: bill._id, type: 'cancel_reverse' }).session(session);
-    // An edited bill may already have been reversed once; only reverse what is still out
+    const reversed = await StockMovement.find({ businessId, refType: 'bill', refId: bill._id, type: { $in: ['cancel_reverse', 'refund_restock'] } }).session(session);
     const outstanding = new Map<string, { productId: any; pool: string; qty: number; costPaise: number }>();
     for (const m of [...movements, ...reversed]) {
       const k = `${m.productId}:${m.pool}`;
       const cur = outstanding.get(k) || { productId: m.productId, pool: m.pool, qty: 0, costPaise: 0 };
       cur.qty += m.qty;
-      cur.costPaise += m.type === 'cancel_reverse' ? -(m.costPaise || 0) : m.costPaise || 0;
+      cur.costPaise += m.type === 'cancel_reverse' || m.type === 'refund_restock' ? -(m.costPaise || 0) : m.costPaise || 0;
       outstanding.set(k, cur);
     }
     for (const o of outstanding.values()) {
@@ -1405,9 +1556,15 @@ export class BillingService {
       customer.duePaise += amt;
     }
 
-    // Customer visit stats
-    customer.stats.visits = Math.max(0, customer.stats.visits - 1);
-    customer.stats.spendPaise = Math.max(0, customer.stats.spendPaise - bill.totals.totalPaise);
+    // Customer visit stats (mirror applyBillEffects)
+    const hasVisitLine = bill.lines.some((l) => l.kind === 'service' || l.kind === 'product');
+    const earnedSpendPaise = bill.totals.recognizedRevenuePaise ?? bill.totals.taxablePaise;
+    if (hasVisitLine) {
+      customer.stats.visits = Math.max(0, customer.stats.visits - 1);
+    }
+    if (earnedSpendPaise > 0) {
+      customer.stats.spendPaise = Math.max(0, customer.stats.spendPaise - earnedSpendPaise);
+    }
     await persistCustomerChanges(customer, session);
 
     // Daily summary of the bill's own business day
@@ -1415,7 +1572,16 @@ export class BillingService {
     for (const p of bill.payments) {
       collectionsDec[`collections.${p.mode}`] = (collectionsDec[`collections.${p.mode}`] || 0) - p.amountPaise;
     }
-    const byKind = (kinds: string[]) => sum(bill.lines.filter((l) => kinds.includes(l.kind)).map((l) => l.totalPaise));
+    let servicesPaise = 0;
+    let productsPaise = 0;
+    let plansPaise = 0;
+    let prepaidSoldPaise = 0;
+    for (const l of bill.lines) {
+      if (l.kind === 'service') servicesPaise += (l as any).recognizedRevenuePaise ?? l.taxablePaise;
+      else if (l.kind === 'product') productsPaise += l.taxablePaise;
+      else if (l.kind === 'membership') plansPaise += l.taxablePaise;
+      else prepaidSoldPaise += l.taxablePaise;
+    }
     await DailySummary.findByIdAndUpdate(
       `${branchId.toString()}:${bill.businessDate}`,
       {
@@ -1424,11 +1590,12 @@ export class BillingService {
           ...(opts.countAsCancel ? { 'counts.cancelled': 1 } : {}),
           'sales.grossPaise': -bill.totals.grossPaise,
           'sales.discountPaise': -bill.totals.discountPaise,
-          'sales.netPaise': -bill.totals.taxablePaise,
+          'sales.netPaise': -(bill.totals.recognizedRevenuePaise ?? bill.totals.taxablePaise),
           'sales.taxPaise': -(bill.totals.cgstPaise + bill.totals.sgstPaise),
-          'sales.servicesPaise': -byKind(['service']),
-          'sales.productsPaise': -byKind(['product']),
-          'sales.plansPaise': -byKind(['membership', 'package', 'wallet_topup', 'voucher']),
+          'sales.servicesPaise': -servicesPaise,
+          'sales.productsPaise': -productsPaise,
+          'sales.plansPaise': -plansPaise,
+          'sales.prepaidSoldPaise': -prepaidSoldPaise,
           tipsPaise: -sum(bill.tips.map((t) => t.amountPaise)),
           ...collectionsDec,
         },
@@ -1507,18 +1674,24 @@ export class BillingService {
   }
 
   /**
-   * Records a refund on a paid bill (money back; stock and stats are unchanged).
+   * Records a refund on a paid bill. Supports line-level refunds (restock, sales & commission reversal,
+   * credit note) as well as legacy amount-only refunds (still issues a credit note).
    */
   async refundBill(
     ctx: RequestContext,
     billIdStr: string,
-    amountPaise: number,
-    mode: string,
-    reason: string
+    inputOrAmount: number | { amountPaise?: number; lines?: { lineId: string; qty: number }[]; mode: string; reason: string },
+    modeArg?: string,
+    reasonArg?: string
   ): Promise<IBill> {
     if (ctx.role !== 'owner' && ctx.role !== 'manager') {
       throw new AppError(403, 'FORBIDDEN', 'Only manager or owner can refund bills');
     }
+
+    const input =
+      typeof inputOrAmount === 'number'
+        ? { amountPaise: inputOrAmount, mode: modeArg!, reason: reasonArg!, lines: undefined }
+        : inputOrAmount;
 
     const businessId = toObjectId(ctx.businessId!);
     const billId = toObjectId(billIdStr);
@@ -1532,33 +1705,144 @@ export class BillingService {
         throw new AppError(422, 'INVALID_TRANSITION', `Cannot refund a bill that is ${bill.status.replace('_', ' ')}`);
       }
 
+      const businessDate = getBusinessDate(new Date());
+      const [business, branch] = await Promise.all([
+        Business.findById(businessId).select('fyStartMonth').session(session),
+        Branch.findOne({ _id: bill.branchId, businessId }).select('invoicePrefix').session(session),
+      ]);
+      const fy = getFinancialYear(new Date(), business?.fyStartMonth || 4);
+      const creditNoteNo = await this.getNextCreditNoteNumber(businessId, bill.branchId, branch?.invoicePrefix || 'CN', fy, session);
+
+      let refundAmountPaise = input.amountPaise || 0;
+      const refundLines: any[] = [];
+
+      if (input.lines && input.lines.length > 0) {
+        let computedTotal = 0;
+        for (const reqLine of input.lines) {
+          const line: any = bill.lines.find((l) => l._id?.toString() === String(reqLine.lineId));
+          if (!line) {
+            throw new AppError(404, 'NOT_FOUND', `Bill line ${reqLine.lineId} not found`);
+          }
+          const alreadyQty = line.refundedQty || 0;
+          const remainingQty = line.qty - alreadyQty;
+          if (reqLine.qty <= 0 || reqLine.qty > remainingQty) {
+            throw new AppError(422, 'VALIDATION_ERROR', `Cannot refund ${reqLine.qty} of ${line.name}; only ${remainingQty} remaining`);
+          }
+
+          const isFullRemaining = reqLine.qty === remainingQty;
+          const alreadyLineTotal = line.refundedPaise || 0;
+          const lineTotalPaise = isFullRemaining
+            ? Math.max(0, line.totalPaise - alreadyLineTotal)
+            : Math.round((line.totalPaise * reqLine.qty) / line.qty);
+          const taxablePaise = Math.round((line.taxablePaise * reqLine.qty) / line.qty);
+          const cgstPaise = Math.round((line.cgstPaise * reqLine.qty) / line.qty);
+          const sgstPaise = Math.round((line.sgstPaise * reqLine.qty) / line.qty);
+
+          line.refundedQty = alreadyQty + reqLine.qty;
+          line.refundedPaise = alreadyLineTotal + lineTotalPaise;
+          computedTotal += lineTotalPaise;
+
+          let commissionReversedPaise = 0;
+          for (const st of line.staff || []) {
+            const alreadyComm = st.refundedCommissionPaise || 0;
+            const revComm = isFullRemaining
+              ? Math.max(0, (st.commissionPaise || 0) - alreadyComm)
+              : Math.round(((st.commissionPaise || 0) * reqLine.qty) / line.qty);
+            st.refundedCommissionPaise = alreadyComm + revComm;
+            commissionReversedPaise += revComm;
+          }
+
+          // Restock retail product lines
+          if (line.kind === 'product') {
+            const prod = await Product.findOne({ _id: line.refId, businessId })
+              .select('purchasePricePaise unitsPerPurchase type')
+              .session(session);
+            const unitCost = prod ? (prod.purchasePricePaise || 0) / (prod.unitsPerPurchase || 1) : 0;
+            const poolsToRestock: ('retail' | 'consumable')[] =
+              prod?.type === 'both' ? ['retail', 'consumable'] : ['retail'];
+            for (const pool of poolsToRestock) {
+              await new StockMovement({
+                businessId,
+                branchId: bill.branchId,
+                productId: line.refId,
+                pool,
+                type: 'refund_restock',
+                qty: reqLine.qty,
+                costPaise: Math.round(unitCost * reqLine.qty),
+                refType: 'bill',
+                refId: bill._id,
+                reason: input.reason,
+                businessDate,
+              }).save({ session });
+              await StockBalance.findOneAndUpdate(
+                { businessId, branchId: bill.branchId, productId: line.refId, pool },
+                { $inc: { qty: reqLine.qty }, $set: { lastMovementAt: new Date() } },
+                { upsert: true, session }
+              );
+            }
+          }
+
+          refundLines.push({
+            lineId: line._id,
+            name: line.name,
+            kind: line.kind,
+            qty: reqLine.qty,
+            taxablePaise,
+            cgstPaise,
+            sgstPaise,
+            totalPaise: lineTotalPaise,
+            commissionReversedPaise,
+          });
+        }
+        refundAmountPaise = input.amountPaise ?? computedTotal;
+      }
+
       const totalRefunded = (bill.refunds || []).reduce((acc, r) => acc + r.amountPaise, 0);
-      if (totalRefunded + amountPaise > bill.totals.paidPaise) {
+      if (totalRefunded + refundAmountPaise > bill.totals.paidPaise) {
         throw new AppError(422, 'VALIDATION_ERROR', 'Total refunds cannot exceed total paid amount', {
           details: { refundablePaise: bill.totals.paidPaise - totalRefunded },
         });
       }
 
-      const businessDate = getBusinessDate(new Date());
+      if (input.mode === 'wallet') {
+        const customer = await Customer.findOneAndUpdate(
+          { _id: bill.customerId, businessId },
+          { $inc: { walletBalancePaise: refundAmountPaise } },
+          { new: true, session }
+        );
+        if (customer) {
+          await new WalletLedger({
+            businessId,
+            customerId: customer._id,
+            branchId: bill.branchId,
+            type: 'refund',
+            amountPaise: refundAmountPaise,
+            billId: bill._id,
+            reason: input.reason,
+            balanceAfterPaise: customer.walletBalancePaise,
+          }).save({ session });
+        }
+      }
 
       bill.refunds.push({
-        amountPaise,
-        mode,
-        reason,
+        creditNoteNo,
+        amountPaise: refundAmountPaise,
+        mode: input.mode,
+        reason: input.reason,
         by: toObjectId(ctx.userId),
         at: new Date(),
         businessDate,
-      });
+        ...(refundLines.length ? { lines: refundLines } : {}),
+      } as any);
 
-      bill.status = totalRefunded + amountPaise >= bill.totals.paidPaise ? 'refunded' : 'partly_refunded';
+      bill.status = totalRefunded + refundAmountPaise >= bill.totals.paidPaise ? 'refunded' : 'partly_refunded';
       await bill.save({ session });
 
-      // A refund counts against the day it is paid out (which may differ from the bill's day)
       await DailySummary.findByIdAndUpdate(
         `${bill.branchId.toString()}:${businessDate}`,
         {
           $setOnInsert: { businessId, branchId: bill.branchId, businessDate },
-          $inc: { refundsPaise: amountPaise },
+          $inc: { refundsPaise: refundAmountPaise },
         },
         { upsert: true, session }
       );
@@ -1569,8 +1853,8 @@ export class BillingService {
         entity: 'bill',
         entityId: bill._id,
         branchId: bill.branchId,
-        reason,
-        after: { amountPaise, mode, status: bill.status },
+        reason: input.reason,
+        after: { creditNoteNo, amountPaise: refundAmountPaise, mode: input.mode, status: bill.status, lines: refundLines },
         session,
       });
 
@@ -1809,14 +2093,111 @@ export class BillingService {
     return { bills, total };
   }
 
+  async getBillsSummary(ctx: RequestContext, branchIdStr: string, filters: { from?: string; to?: string }): Promise<any> {
+    const businessId = toObjectId(ctx.businessId!);
+    const branchId = toObjectId(branchIdStr);
+    const today = getBusinessDate(new Date());
+    const from = filters.from || today;
+    const to = filters.to || today;
+
+    const [bills, receipts] = await Promise.all([
+      Bill.find({
+        businessId,
+        branchId,
+        businessDate: { $gte: from, $lte: to },
+        status: { $in: ['paid', 'partly_paid', 'refunded', 'partly_refunded'] },
+      }).lean(),
+      DueReceipt.find({
+        businessId,
+        branchId,
+        businessDate: { $gte: from, $lte: to },
+        status: { $ne: 'cancelled' },
+      }).lean(),
+    ]);
+
+    let cashPaise = 0;
+    let upiPaise = 0;
+    let cardPaise = 0;
+    let bankPaise = 0;
+    let walletRedeemedPaise = 0;
+    let netSalesPaise = 0;
+    let totalSalesPaise = 0;
+
+    for (const b of bills) {
+      netSalesPaise += b.totals?.recognizedRevenuePaise ?? b.totals?.taxablePaise ?? 0;
+      totalSalesPaise += b.totals?.totalPaise || 0;
+      for (const p of b.payments || []) {
+        if (p.mode === 'cash') cashPaise += p.amountPaise;
+        else if (p.mode === 'upi') upiPaise += p.amountPaise;
+        else if (p.mode === 'card') cardPaise += p.amountPaise;
+        else if (p.mode === 'bank') bankPaise += p.amountPaise;
+        else if (p.mode === 'wallet') walletRedeemedPaise += p.amountPaise;
+      }
+    }
+    for (const r of receipts) {
+      for (const p of r.payments || []) {
+        if (p.mode === 'cash') cashPaise += p.amountPaise;
+        else if (p.mode === 'upi') upiPaise += p.amountPaise;
+        else if (p.mode === 'card') cardPaise += p.amountPaise;
+        else if (p.mode === 'bank') bankPaise += p.amountPaise;
+      }
+    }
+
+    // Unified collections definition: cash + UPI + card + bank (never wallet)
+    const collectionsPaise = cashPaise + upiPaise + cardPaise + bankPaise;
+    return {
+      from,
+      to,
+      billsCount: bills.length,
+      netSalesPaise,
+      totalSalesPaise,
+      collections: {
+        cashPaise,
+        upiPaise,
+        cardPaise,
+        bankPaise,
+        totalPaise: collectionsPaise,
+      },
+      walletRedeemedPaise,
+    };
+  }
+
   async getBillById(ctx: RequestContext, id: string): Promise<any> {
     const businessId = toObjectId(ctx.businessId!);
     const bill = await Bill.findOne({ _id: toObjectId(id), businessId });
     if (!bill) throw new AppError(404, 'NOT_FOUND', 'Bill not found');
     assertBillScope(ctx, bill);
 
-    const versions = await BillVersion.find({ businessId, billId: bill._id }).sort({ version: -1 });
-    return { bill, versions };
+    const [versions, lockedRun] = await Promise.all([
+      BillVersion.find({ businessId, billId: bill._id }).sort({ version: -1 }),
+      PayrollRun.findOne({
+        businessId,
+        branchId: bill.branchId,
+        month: bill.businessDate.slice(0, 7),
+        status: { $in: ['locked', 'paid'] },
+      }).select('_id lockedAt'),
+    ]);
+
+    const isPayrollLocked = Boolean(
+      bill.payrollRunId ||
+        (lockedRun && (!lockedRun.lockedAt || !bill.createdAt || bill.createdAt <= lockedRun.lockedAt))
+    );
+
+    return { bill, versions, isPayrollLocked };
+  }
+
+  async getCreditNotePdf(ctx: RequestContext, billId: string, creditNoteNo: string): Promise<{ creditNoteNo: string; pdf: Buffer }> {
+    const { bill } = await this.getBillById(ctx, billId);
+    const refund = (bill.refunds || []).find((r: any) => r.creditNoteNo === creditNoteNo);
+    if (!refund) {
+      throw new AppError(404, 'NOT_FOUND', 'Credit note not found on this bill');
+    }
+    const [business, branch] = await Promise.all([
+      Business.findById(bill.businessId).select('name gst address'),
+      Branch.findOne({ _id: bill.branchId, businessId: bill.businessId }).select('name address phone'),
+    ]);
+    const pdf = await pdfService.generateCreditNotePdf(bill.toObject(), refund.toObject ? refund.toObject() : refund, business?.toObject(), branch?.toObject());
+    return { creditNoteNo, pdf };
   }
 
   /**

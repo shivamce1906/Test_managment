@@ -75,16 +75,17 @@ export function createDayEndWorker(): Worker {
             businessId: bId,
             branchId: branch._id,
             businessDate: date,
-            status: { $in: ['paid', 'partly_paid'] },
+            status: { $in: ['paid', 'partly_paid', 'refunded', 'partly_refunded'] },
           });
 
-          const totalRevenuePaise = bills.reduce((acc, b) => acc + (b.totals?.totalPaise || 0), 0);
+          const totalRevenuePaise = bills.reduce((acc, b) => acc + (b.totals?.recognizedRevenuePaise ?? b.totals?.taxablePaise ?? 0), 0);
           const grossSalesPaise = bills.reduce((acc, b) => acc + (b.totals?.grossPaise || 0), 0);
           const discountPaise = bills.reduce((acc, b) => acc + (b.totals?.discountPaise || 0), 0);
 
           let cashPaise = 0;
           let upiPaise = 0;
           let cardPaise = 0;
+          let bankPaise = 0;
           let walletPaise = 0;
 
           for (const b of bills) {
@@ -92,6 +93,7 @@ export function createDayEndWorker(): Worker {
               if (p.mode === 'cash') cashPaise += p.amountPaise;
               else if (p.mode === 'upi') upiPaise += p.amountPaise;
               else if (p.mode === 'card') cardPaise += p.amountPaise;
+              else if (p.mode === 'bank') bankPaise += p.amountPaise;
               else if (p.mode === 'wallet') walletPaise += p.amountPaise;
             }
           }
@@ -119,11 +121,13 @@ export function createDayEndWorker(): Worker {
           const countedCashPaise = closure ? (closure.counted?.cashPaise ?? expectedCashPaise) : 0;
           const diffCashPaise = closure?.diff?.cashPaise ?? 0;
 
-          // Expenses
+          // Expenses (non-deleted till expenses)
           const expenses = await Expense.find({
             businessId: bId,
             branchId: branch._id,
             businessDate: date,
+            paidFrom: 'till',
+            deletedAt: null,
           });
           const totalExpensePaise = expenses.reduce((acc, e) => acc + (e.amountPaise || 0), 0);
 
@@ -176,7 +180,8 @@ export function createDayEndWorker(): Worker {
             `• Cash: ₹${(cashPaise / 100).toFixed(2)}`,
             `• UPI: ₹${(upiPaise / 100).toFixed(2)}`,
             `• Card: ₹${(cardPaise / 100).toFixed(2)}`,
-            `• Wallet: ₹${(walletPaise / 100).toFixed(2)}`,
+            ...(bankPaise > 0 ? [`• Bank: ₹${(bankPaise / 100).toFixed(2)}`] : []),
+            `• Wallet (redeemed): ₹${(walletPaise / 100).toFixed(2)}`,
             ``,
             `🧾 *Activity Summary:*`,
             `• Invoices Raised: ${billCount}`,
@@ -258,19 +263,20 @@ async function rebuildDailySummaryForBranch(branch: any, date: string): Promise<
   const receipts = await DueReceipt.find({ businessId, branchId, businessDate: date, status: { $ne: 'cancelled' } });
   const refundedBills = await Bill.find({ businessId, branchId, 'refunds.businessDate': date }).select('refunds');
 
-  const sales = { grossPaise: 0, discountPaise: 0, netPaise: 0, taxPaise: 0, servicesPaise: 0, productsPaise: 0, plansPaise: 0 };
-  const collections: Record<string, number> = { cash: 0, upi: 0, card: 0, wallet: 0 };
+  const sales = { grossPaise: 0, discountPaise: 0, netPaise: 0, taxPaise: 0, servicesPaise: 0, productsPaise: 0, plansPaise: 0, prepaidSoldPaise: 0 };
+  const collections: Record<string, number> = { cash: 0, upi: 0, card: 0, bank: 0, wallet: 0 };
   let tipsPaise = 0;
 
   for (const bill of bills) {
     sales.grossPaise += bill.totals?.grossPaise || 0;
     sales.discountPaise += bill.totals?.discountPaise || 0;
-    sales.netPaise += bill.totals?.taxablePaise || 0;
+    sales.netPaise += bill.totals?.recognizedRevenuePaise ?? bill.totals?.taxablePaise ?? 0;
     sales.taxPaise += (bill.totals?.cgstPaise || 0) + (bill.totals?.sgstPaise || 0);
     for (const line of bill.lines || []) {
-      if (line.kind === 'service') sales.servicesPaise += line.totalPaise;
-      else if (line.kind === 'product') sales.productsPaise += line.totalPaise;
-      else sales.plansPaise += line.totalPaise; // membership, package, voucher, wallet top-up (as billing does)
+      if (line.kind === 'service') sales.servicesPaise += (line as any).recognizedRevenuePaise ?? line.taxablePaise;
+      else if (line.kind === 'product') sales.productsPaise += line.taxablePaise;
+      else if (line.kind === 'membership') sales.plansPaise += line.taxablePaise;
+      else sales.prepaidSoldPaise += line.taxablePaise;
     }
     for (const p of bill.payments || []) collections[p.mode] = (collections[p.mode] || 0) + p.amountPaise;
     tipsPaise += (bill.tips || []).reduce((sum: number, t: any) => sum + (t.amountPaise || 0), 0);

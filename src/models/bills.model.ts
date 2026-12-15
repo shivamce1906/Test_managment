@@ -6,6 +6,8 @@ export interface IBillLine {
   _id?: Types.ObjectId;
   kind: 'service' | 'product' | 'membership' | 'package' | 'wallet_topup' | 'voucher';
   refId: Types.ObjectId;
+  variantId?: Types.ObjectId;
+  variantName?: string;
   name: string;
   hsnSac?: string;
   qty: number;
@@ -16,15 +18,20 @@ export interface IBillLine {
   };
   discountPaise: number;
   taxablePaise: number;
+  recognizedRevenuePaise?: number;
   gstBps: number;
   cgstPaise: number;
   sgstPaise: number;
   totalPaise: number;
+  refundedQty?: number;
+  refundedPaise?: number;
+  voucherCodes?: string[];
   staff: {
     staffId: Types.ObjectId;
     name: string;
     splitBps: number;
     commissionPaise: number;
+    refundedCommissionPaise?: number;
   }[];
   consumablesUsed?: {
     productId: Types.ObjectId;
@@ -42,7 +49,7 @@ export interface IBillRedemption {
 }
 
 export interface IBillPayment {
-  mode: 'cash' | 'upi' | 'card' | 'wallet';
+  mode: 'cash' | 'upi' | 'card' | 'wallet' | 'bank';
   amountPaise: number;
   businessDate: string;
   tenderedPaise?: number;
@@ -65,17 +72,34 @@ export interface IBillTotals {
   sgstPaise: number;
   roundOffPaise: number;
   totalPaise: number;
+  voucherAppliedPaise?: number;
+  prepaidLiabilityPaise?: number;
+  recognizedRevenuePaise?: number;
   paidPaise: number;
   duePaise: number;
 }
 
+export interface IBillRefundLine {
+  lineId: Types.ObjectId;
+  name: string;
+  kind: string;
+  qty: number;
+  taxablePaise: number;
+  cgstPaise: number;
+  sgstPaise: number;
+  totalPaise: number;
+  commissionReversedPaise: number;
+}
+
 export interface IBillRefund {
+  creditNoteNo?: string;
   amountPaise: number;
   mode: string;
   reason: string;
   by: Types.ObjectId;
   at: Date;
   businessDate: string;
+  lines?: IBillRefundLine[];
 }
 
 export interface IBill extends Document {
@@ -126,6 +150,7 @@ export interface IBill extends Document {
     campaignId?: Types.ObjectId;
     discountPaise?: number;
   };
+  payrollRunId?: Types.ObjectId;
   idempotencyKey: string;
   createdAt: Date;
   updatedAt: Date;
@@ -157,6 +182,8 @@ const billSchema = new Schema<IBill>(
           required: true,
         },
         refId: { type: Schema.Types.ObjectId, required: true },
+        variantId: { type: Schema.Types.ObjectId },
+        variantName: { type: String },
         name: { type: String, required: true },
         hsnSac: { type: String },
         qty: { type: Number, required: true },
@@ -167,16 +194,21 @@ const billSchema = new Schema<IBill>(
         },
         discountPaise: { type: Number, default: 0, required: true },
         taxablePaise: { type: Number, required: true },
+        recognizedRevenuePaise: { type: Number, default: 0 },
         gstBps: { type: Number, default: 0, required: true },
         cgstPaise: { type: Number, default: 0, required: true },
         sgstPaise: { type: Number, default: 0, required: true },
         totalPaise: { type: Number, required: true },
+        refundedQty: { type: Number, default: 0 },
+        refundedPaise: { type: Number, default: 0 },
+        voucherCodes: [{ type: String }],
         staff: [
           {
             staffId: { type: Schema.Types.ObjectId, ref: 'staff', required: true },
             name: { type: String, required: true },
             splitBps: { type: Number, required: true },
             commissionPaise: { type: Number, default: 0, required: true },
+            refundedCommissionPaise: { type: Number, default: 0 },
           },
         ],
         consumablesUsed: [
@@ -209,12 +241,15 @@ const billSchema = new Schema<IBill>(
       sgstPaise: { type: Number, default: 0, required: true },
       roundOffPaise: { type: Number, default: 0, required: true },
       totalPaise: { type: Number, required: true },
+      voucherAppliedPaise: { type: Number, default: 0 },
+      prepaidLiabilityPaise: { type: Number, default: 0 },
+      recognizedRevenuePaise: { type: Number, default: 0 },
       paidPaise: { type: Number, default: 0, required: true },
       duePaise: { type: Number, default: 0, required: true },
     },
     payments: [
       {
-        mode: { type: String, enum: ['cash', 'upi', 'card', 'wallet'], required: true },
+        mode: { type: String, enum: ['cash', 'upi', 'card', 'wallet', 'bank'], required: true },
         amountPaise: { type: Number, required: true },
         businessDate: { type: String, required: true },
         tenderedPaise: { type: Number },
@@ -252,9 +287,23 @@ const billSchema = new Schema<IBill>(
     },
     refunds: [
       {
+        creditNoteNo: { type: String },
         amountPaise: { type: Number, required: true },
         mode: { type: String, required: true },
         reason: { type: String, required: true },
+        lines: [
+          {
+            lineId: { type: Schema.Types.ObjectId, required: true },
+            name: { type: String },
+            kind: { type: String },
+            qty: { type: Number, required: true },
+            taxablePaise: { type: Number },
+            cgstPaise: { type: Number },
+            sgstPaise: { type: Number },
+            totalPaise: { type: Number, required: true },
+            commissionReversedPaise: { type: Number },
+          },
+        ],
         by: { type: Schema.Types.ObjectId, ref: 'users', required: true },
         at: { type: Date, default: Date.now, required: true },
         businessDate: { type: String, required: true },
@@ -267,6 +316,7 @@ const billSchema = new Schema<IBill>(
       discountPaise: { type: Number, default: 0 },
     },
     idempotencyKey: { type: String, required: true },
+    payrollRunId: { type: Schema.Types.ObjectId, ref: 'payroll_runs' },
   },
   {
     collection: 'bills',

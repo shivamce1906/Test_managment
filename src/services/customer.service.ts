@@ -63,7 +63,7 @@ export class CustomerService {
       address: data.address,
       source: data.source || 'walk_in',
       referredBy: data.referredBy ? toObjectId(data.referredBy) : undefined,
-      tags: data.tags || [],
+      tags: [...new Set((data.tags || []).map((t: string) => t.trim().toLowerCase()).filter(Boolean))],
       waOptIn: data.waOptIn !== undefined ? data.waOptIn : true,
       doNotMessage: data.doNotMessage !== undefined ? data.doNotMessage : false,
       notes: data.notes,
@@ -128,6 +128,9 @@ export class CustomerService {
 
     const before = customer.toObject();
     Object.assign(customer, updates);
+    if (updates.tags) {
+      customer.tags = [...new Set<string>(updates.tags.map((t: unknown) => String(t).trim().toLowerCase()).filter(Boolean))];
+    }
     if (input.altPhones) {
       customer.altPhones = input.altPhones.map(normalizePhone);
     }
@@ -239,7 +242,7 @@ export class CustomerService {
     }
 
     if (filters.tags && filters.tags.length > 0) {
-      query.tags = { $in: filters.tags };
+      query.tags = { $in: [...new Set(filters.tags.map((t) => t.trim().toLowerCase()).filter(Boolean))] };
     }
 
     if (filters.lastVisitFrom || filters.lastVisitTo) {
@@ -248,14 +251,20 @@ export class CustomerService {
       if (filters.lastVisitTo) query['stats.lastVisit'].$lte = filters.lastVisitTo;
     }
 
-    // Segments filters
+    // Unified segment definitions (matching Marketing segmentation & Reports)
+    const daysAgo = (n: number) => getBusinessDate(new Date(Date.now() - n * 24 * 60 * 60 * 1000));
     if (filters.segment === 'new') {
       query['stats.visits'] = 1;
     } else if (filters.segment === 'regular') {
       query['stats.visits'] = { $gte: 3 };
     } else if (filters.segment === 'lapsed') {
-      const sixtyDaysAgo = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000);
-      query['stats.lastVisit'] = { $lt: getBusinessDate(sixtyDaysAgo) };
+      query['stats.lastVisit'] = { $lte: daysAgo(60) };
+    } else if (filters.segment === 'inactive_30') {
+      query['stats.lastVisit'] = { $lte: daysAgo(30), $gt: daysAgo(60) };
+    } else if (filters.segment === 'inactive_60') {
+      query['stats.lastVisit'] = { $lte: daysAgo(60), $gt: daysAgo(90) };
+    } else if (filters.segment === 'inactive_90') {
+      query['stats.lastVisit'] = { $lte: daysAgo(90) };
     }
 
     const page = Math.max(1, filters.page || 1);
@@ -359,10 +368,11 @@ export class CustomerService {
       target.stats.spendPaise += duplicate.stats.spendPaise;
       target.stats.noShows += duplicate.stats.noShows;
 
-      // Add duplicate's phone to target's altPhones
+      // Add duplicate's phone and tags to target
       if (!target.altPhones.includes(duplicate.phone)) {
         target.altPhones.push(duplicate.phone);
       }
+      target.tags = [...new Set([...(target.tags || []), ...(duplicate.tags || [])])];
 
       // Append service notes
       target.serviceNotes = [...target.serviceNotes, ...duplicate.serviceNotes].slice(0, 200);

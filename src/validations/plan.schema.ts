@@ -23,6 +23,10 @@ export const createPlanSchema = z.object({
     valuePaise: z.number().int().positive(),
   }).optional(),
   branchScope: z.array(objectIdSchema).default([]),
+  saleCommission: z.object({
+    type: z.enum(['pct', 'fixed']),
+    value: z.number().int().nonnegative(),
+  }).optional(),
   active: z.boolean().default(true),
 }).superRefine((p, ctx) => {
   // Each type needs its own block
@@ -40,6 +44,10 @@ export const updatePlanSchema = z.object({
   active: z.boolean().optional(),
   validityDays: z.number().int().positive().max(3650).optional(),
   branchScope: z.array(objectIdSchema).optional(),
+  saleCommission: z.object({
+    type: z.enum(['pct', 'fixed']),
+    value: z.number().int().nonnegative(),
+  }).nullable().optional(),
 }).strict();
 
 export const listPlansQuerySchema = z.object({

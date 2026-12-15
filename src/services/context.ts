@@ -9,6 +9,7 @@ export interface RequestContext {
   name: string;
   email?: string;
   branchIds: string[]; // Branches assigned to user (empty for owner = all)
+  staffId?: string;
   flags?: Record<string, any>;
   billedBy?: string; // For branch logins, the receptionist chosen on bill
   ip?: string;

@@ -10,7 +10,7 @@ const rs = (paise: number) =>
   `Rs. ${(paise / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const pct = (bps: number) => `${(bps / 100).toFixed(bps % 100 ? 2 : 0)}%`;
 
-const MODE_LABEL: Record<string, string> = { cash: 'Cash', upi: 'UPI', card: 'Card', wallet: 'Wallet' };
+const MODE_LABEL: Record<string, string> = { cash: 'Cash', upi: 'UPI', card: 'Card', bank: 'Bank', wallet: 'Wallet' };
 const STATUS_STAMP: Record<string, string> = {
   cancelled: 'CANCELLED',
   rejected: 'REJECTED',
@@ -92,9 +92,11 @@ async function renderA4(bill: any, business: any, branch: any): Promise<Buffer> 
   row(cols.map((c) => c.h), true);
   bill.lines.forEach((l: any, i: number) => {
     const staff = (l.staff || []).map((st: any) => st.name).filter(Boolean).join(', ');
+    const vouchers = (l.voucherCodes || []).length ? `Code: ${l.voucherCodes.join(', ')}` : '';
+    const itemDesc = [l.name, staff, vouchers].filter(Boolean).join('\n');
     row([
       String(i + 1),
-      staff ? `${l.name}\n${staff}` : l.name,
+      itemDesc,
       l.hsnSac || '',
       String(l.qty),
       rs(l.unitPricePaise),
@@ -137,7 +139,7 @@ async function renderA4(bill: any, business: any, branch: any): Promise<Buffer> 
   }
   if (t.duePaise) doc.font('Helvetica-Bold').text(`Balance due: ${rs(t.duePaise)}`, left, y + 2);
   for (const r of bill.refunds || []) {
-    doc.font('Helvetica').text(`Refund ${r.businessDate} (${MODE_LABEL[r.mode] || r.mode}): ${rs(r.amountPaise)}`, left, doc.y + 2);
+    doc.font('Helvetica').text(`Refund ${r.businessDate}${r.creditNoteNo ? ` [${r.creditNoteNo}]` : ''} (${MODE_LABEL[r.mode] || r.mode}): ${rs(r.amountPaise)}`, left, doc.y + 2);
   }
 
   // Status stamp for cancelled / unapproved / refunded bills
@@ -175,6 +177,7 @@ async function renderThermal(bill: any, business: any, branch: any): Promise<Buf
   rule();
   for (const l of bill.lines) {
     pair(`${l.name} × ${l.qty}`, rs(l.totalPaise));
+    if ((l.voucherCodes || []).length) pair(`  code: ${l.voucherCodes.join(', ')}`, '');
     if (l.discountPaise) pair('  discount', `- ${rs(l.discountPaise)}`);
   }
   rule();
@@ -195,5 +198,56 @@ async function renderThermal(bill: any, business: any, branch: any): Promise<Buf
   }
   rule();
   center(`Billed by ${bill.billedByName || '—'}. Thank you!`, 7);
+  return collect(doc);
+}
+
+export async function renderCreditNotePdf(bill: any, refund: any, business: any, branch: any): Promise<Buffer> {
+  const doc = new PDFDocument({ size: 'A4', margin: 40, info: { Title: `Credit Note ${refund.creditNoteNo || bill.invoiceNo}`, Author: business?.name || 'Glox' } });
+  const left = 40;
+  const right = 555;
+  const width = right - left;
+
+  doc.font('Helvetica-Bold').fontSize(16).text(business?.name || 'Salon', left, 40);
+  doc.font('Helvetica').fontSize(9).fillColor('#444');
+  doc.text(`${branch?.name || ''} — ${addressLine(branch?.address)}`, { width: 330 });
+  if (bill.gstApplied && business?.gst?.gstin) doc.text(`GSTIN: ${business.gst.gstin}`);
+
+  doc.font('Helvetica-Bold').fontSize(13).fillColor('#000').text('CREDIT NOTE', 370, 40, { width: 185, align: 'right' });
+  doc.font('Helvetica').fontSize(9).fillColor('#444');
+  doc.text(`Credit Note No: ${refund.creditNoteNo || '—'}`, 370, doc.y + 2, { width: 185, align: 'right' });
+  doc.text(`Original Invoice: ${bill.invoiceNo}`, 370, doc.y, { width: 185, align: 'right' });
+  doc.text(`Date: ${refund.businessDate}`, 370, doc.y, { width: 185, align: 'right' });
+
+  let y = Math.max(doc.y, 120) + 10;
+  doc.moveTo(left, y).lineTo(right, y).strokeColor('#ccc').stroke();
+  y += 8;
+  doc.fillColor('#000').font('Helvetica-Bold').fontSize(10).text('Customer', left, y);
+  doc.font('Helvetica').fontSize(9).text(bill.customerSnap?.name || 'Customer', left, doc.y + 1);
+  doc.text(`Reason: ${refund.reason}`, left, doc.y + 2);
+  doc.text(`Mode: ${MODE_LABEL[refund.mode] || refund.mode}`, left, doc.y + 1);
+
+  y = doc.y + 16;
+  const lines = refund.lines || [];
+  if (lines.length) {
+    doc.font('Helvetica-Bold').fontSize(9);
+    doc.text('Item', left, y, { width: 220 });
+    doc.text('Qty', left + 220, y, { width: 50, align: 'right' });
+    doc.text('Taxable', left + 270, y, { width: 80, align: 'right' });
+    doc.text('GST', left + 350, y, { width: 70, align: 'right' });
+    doc.text('Total', left + 420, y, { width: 95, align: 'right' });
+    y += 16;
+    doc.font('Helvetica').fontSize(9);
+    for (const l of lines) {
+      doc.text(l.name, left, y, { width: 220 });
+      doc.text(String(l.qty), left + 220, y, { width: 50, align: 'right' });
+      doc.text(rs(l.taxablePaise), left + 270, y, { width: 80, align: 'right' });
+      doc.text(rs((l.cgstPaise || 0) + (l.sgstPaise || 0)), left + 350, y, { width: 70, align: 'right' });
+      doc.text(rs(l.totalPaise), left + 420, y, { width: 95, align: 'right' });
+      y += 16;
+    }
+    y += 8;
+  }
+
+  doc.font('Helvetica-Bold').fontSize(11).text(`Credit Note Total: ${rs(refund.amountPaise)}`, left, y, { width, align: 'right' });
   return collect(doc);
 }

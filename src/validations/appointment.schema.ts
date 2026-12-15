@@ -3,6 +3,7 @@ import { objectIdSchema, isoDateSchema } from './common.schema';
 
 export const appointmentLineSchema = z.object({
   serviceId: objectIdSchema,
+  variantId: objectIdSchema.optional(),
   staffId: objectIdSchema.optional(), // blank = any available
   start: z.string().datetime(), // ISO 8601 UTC string
 });
@@ -27,6 +28,7 @@ export const walkInAppointmentSchema = z.object({
   customerId: objectIdSchema.optional(),
   newCustomer: inlineCustomerSchema.optional(),
   serviceIds: z.array(objectIdSchema).min(1, 'At least one service is required'),
+  parallel: z.boolean().default(true),
   notes: z.string().optional(),
 }).refine((data) => data.customerId || data.newCustomer, {
   message: 'Either customerId or newCustomer must be provided',

@@ -1,4 +1,4 @@
-import './config/env';
+import { env } from './config/env';
 import express from 'express';
 import helmet from 'helmet';
 import cors from 'cors';
@@ -27,6 +27,7 @@ import { reportRouter } from './routes/report.routes';
 import { auditRouter } from './routes/audit.routes';
 import { notificationRouter } from './routes/notification.routes';
 import { marketingRouter } from './routes/marketing.routes';
+import { importRouter } from './routes/import.routes';
 
 
 export function createApp() {
@@ -34,7 +35,12 @@ export function createApp() {
 
   // Basic security and performance middlewares
   app.use(helmet());
-  app.use(cors({ origin: true, credentials: true }));
+  app.use(
+    cors({
+      origin: (origin, cb) => cb(null, !origin || env.APP_ORIGINS.includes(origin)),
+      credentials: true,
+    })
+  );
   app.use(compression());
   app.use(express.json({ limit: '1mb' }));
   app.use(express.urlencoded({ extended: true }));
@@ -65,6 +71,7 @@ export function createApp() {
   app.use(auditRouter);
   app.use(notificationRouter);
   app.use('/marketing', marketingRouter);
+  app.use('/imports', importRouter);
 
   // Local signed upload/download fallback when S3 credentials are not configured
   app.put('/uploads/local', express.raw({ type: '*/*', limit: '5mb' }), async (req, res, next) => {

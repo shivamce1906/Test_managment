@@ -37,10 +37,11 @@ describe('Phase 3: plans', () => {
     const use = await billIn(w, {
       lines: [serviceLine(w.haircut._id, w.stylist1._id)],
       redemptions: [{ kind: 'voucher', refId: v!._id.toString(), amountPaise: 999999 }],
-      payments: [{ mode: 'cash', amountPaise: 59000 }],
+      payments: [{ mode: 'cash', amountPaise: 68000 }],
     });
     expect(use.status).toBe(201);
-    expect(use.body.totals.taxablePaise).toBe(50000);
+    expect(use.body.totals.taxablePaise).toBe(100000);
+    expect(use.body.totals.voucherAppliedPaise).toBe(50000);
     expect((await as(w.tokens.branchA).get(`/vouchers/${v!.voucherCode}`)).status).toBe(422);
   });
 

@@ -1414,3 +1414,82 @@ export async function sendAppointmentFeedbackMessage(
     { jobId: msg._id.toString() }
   );
 }
+
+/**
+ * Sends gift voucher code(s) via WhatsApp to the buyer when a voucher is sold on a paid bill.
+ */
+export async function sendGiftVoucherMessage(
+  billId: string | Types.ObjectId
+): Promise<void> {
+  const { Bill, CustomerPlan } = await import('../models');
+  const bill = await Bill.findById(billId).setOptions({ skipTenantScope: true });
+  if (!bill || !['paid', 'partly_paid'].includes(bill.status)) return;
+
+  const vouchers = await CustomerPlan.find({
+    businessId: bill.businessId,
+    soldBillId: bill._id,
+    'planSnap.type': 'voucher',
+    voucherCode: { $exists: true },
+  });
+  if (vouchers.length === 0) return;
+
+  const customer = await Customer.findOne({ _id: bill.customerId, businessId: bill.businessId });
+  if (!customer || !customer.phone || customer.doNotMessage || customer.waOptIn === false) return;
+
+  const waNumber = await WaNumber.findOne({ businessId: bill.businessId, status: 'active' });
+  if (!waNumber) return;
+
+  const [branch, business] = await Promise.all([
+    Branch.findOne({ _id: bill.branchId, businessId: bill.businessId }),
+    Business.findById(bill.businessId),
+  ]);
+  const salonName = branch?.name || business?.name || 'our salon';
+
+  let conversation = await WaConversation.findOne({
+    businessId: bill.businessId,
+    numberId: waNumber._id,
+    phone: customer.phone,
+  });
+  if (!conversation) {
+    conversation = await WaConversation.create({
+      businessId: bill.businessId,
+      numberId: waNumber._id,
+      branchId: bill.branchId,
+      phone: customer.phone,
+      customerId: customer._id,
+      lastMessageAt: new Date(),
+      unread: 0,
+    });
+  }
+
+  for (const v of vouchers) {
+    const dedupeId = `gift_voucher:${v._id}`;
+    if (await AutomationSend.findById(dedupeId)) continue;
+    const valRs = ((v.planSnap?.voucher?.valuePaise || 0) / 100).toFixed(2);
+    const text = `Hi ${customer.name}, your gift voucher from ${salonName} worth Rs. ${valRs} is ready! Code: ${v.voucherCode} (valid till ${v.validTill}).`;
+
+    const msg = await WaMessage.create({
+      businessId: bill.businessId,
+      conversationId: conversation._id,
+      direction: 'out',
+      kind: 'text',
+      text,
+      origin: 'transactional',
+      originId: bill._id,
+      status: 'queued',
+    });
+
+    await AutomationSend.create({
+      _id: dedupeId,
+      businessId: bill.businessId,
+      messageId: msg._id,
+      at: new Date(),
+    });
+
+    await whatsappSendQueue().add(
+      'send',
+      { messageId: msg._id.toString() },
+      { jobId: msg._id.toString() }
+    );
+  }
+}

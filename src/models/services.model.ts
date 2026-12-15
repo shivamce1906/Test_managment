@@ -2,6 +2,14 @@ import { Schema, model, Document, Types } from 'mongoose';
 import { tenantScopePlugin } from './plugins/tenantScope.plugin';
 import { baseFieldsPlugin } from './plugins/baseFields.plugin';
 
+export interface IServiceVariant {
+  _id?: Types.ObjectId;
+  name: string;
+  pricePaise: number;
+  durationMin?: number;
+  active: boolean;
+}
+
 export interface IService extends Document {
   businessId: Types.ObjectId;
   categoryId: Types.ObjectId;
@@ -9,6 +17,7 @@ export interface IService extends Document {
   gender: 'men' | 'women' | 'unisex';
   basePricePaise: number;
   durationMin: number;
+  variants?: IServiceVariant[];
   branchPrices: {
     branchId: Types.ObjectId;
     pricePaise?: number;
@@ -39,6 +48,17 @@ const serviceSchema = new Schema<IService>(
     gender: { type: String, enum: ['men', 'women', 'unisex'], required: true },
     basePricePaise: { type: Number, required: true },
     durationMin: { type: Number, required: true },
+    variants: {
+      type: [
+        {
+          name: { type: String, required: true, trim: true },
+          pricePaise: { type: Number, required: true },
+          durationMin: { type: Number },
+          active: { type: Boolean, default: true, required: true },
+        },
+      ],
+      default: [],
+    },
     branchPrices: {
       type: [
         {

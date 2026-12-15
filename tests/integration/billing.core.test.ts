@@ -85,9 +85,9 @@ describe('Billing — create bill (PRD §7, Backend SRS §8)', () => {
     const res = await as(w.tokens.owner).post(`/branches/${w.branchA._id}/bills`, {
       customerId: w.customer._id.toString(),
       lines: [{ kind: 'product', refId: w.retail._id.toString(), qty: 1, staff: [{ staffId: w.stylist1._id.toString(), splitBps: 10000 }] }],
-      payments: [{ mode: 'cash', amountPaise: 59000 }],
+      payments: [{ mode: 'cash', amountPaise: 50000 }],
     });
-    expect(res.body.lines[0].staff[0].commissionPaise).toBe(2500);
+    expect(res.body.lines[0].staff[0].commissionPaise).toBe(2119);
   });
 
   it('staff splits must total 100% -> 422 SPLIT_INVALID', async () => {
@@ -207,7 +207,7 @@ describe('Billing — side effects of a paid bill', () => {
     await as(w.tokens.owner).post(`/branches/${w.branchA._id}/bills`, {
       customerId: w.customer._id.toString(),
       lines: [{ kind: 'product', refId: w.retail._id.toString(), qty: 2 }],
-      payments: [{ mode: 'cash', amountPaise: 118000 }],
+      payments: [{ mode: 'cash', amountPaise: 100000 }],
     });
     expect(await stock(w, w.retail._id, 'retail')).toBe(8);
     const mv = await StockMovement.findOne({ businessId: w.business._id, productId: w.retail._id, type: 'sale' });
@@ -234,7 +234,7 @@ describe('Billing — side effects of a paid bill', () => {
     const res = await as(w.tokens.owner).post(`/branches/${w.branchA._id}/bills`, {
       customerId: w.customer._id.toString(),
       lines: [{ kind: 'product', refId: w.retail._id.toString(), qty: 12 }],
-      payments: [{ mode: 'cash', amountPaise: 708000 }],
+      payments: [{ mode: 'cash', amountPaise: 600000 }],
     });
     expect(res.status).toBe(201);
     expect(await stock(w, w.retail._id, 'retail')).toBe(-2);
@@ -243,7 +243,7 @@ describe('Billing — side effects of a paid bill', () => {
   it('updates customer stats (visits, spend, first/last visit)', async () => {
     await as(w.tokens.branchA).post(`/branches/${w.branchA._id}/bills`, branchBill(w));
     const c = await cust(w);
-    expect(c!.stats).toMatchObject({ visits: 1, spendPaise: 118000, lastVisit: getBusinessDate(), firstVisit: getBusinessDate() });
+    expect(c!.stats).toMatchObject({ visits: 1, spendPaise: 100000, lastVisit: getBusinessDate(), firstVisit: getBusinessDate() });
   });
 
   it('updates the daily summary with sales and collections by mode', async () => {
@@ -307,7 +307,7 @@ describe('Billing — discounts and approvals', () => {
     const r2 = await as(w.tokens.branchA).post(`/branches/${w.branchA._id}/bills`, {
       customerId: w.customer._id.toString(), billedByStaffId: w.receptionist._id.toString(),
       lines: [{ kind: 'product', refId: w.retail._id.toString(), qty: 1 }],
-      billDiscount: { type: 'pct', value: 1500 }, payments: [{ mode: 'cash', amountPaise: 50200 }],
+      billDiscount: { type: 'pct', value: 1500 }, payments: [{ mode: 'cash', amountPaise: 42500 }],
     });
     expect(r2.body.status).toBe('awaiting_approval');
     expect(r2.body.approval.reasons).toContain('discount_over_limit');
@@ -347,7 +347,7 @@ describe('Billing — discounts and approvals', () => {
     const r = await as(w.tokens.branchA).post(`/branches/${w.branchA._id}/bills`, {
       customerId: w.customer._id.toString(), billedByStaffId: w.receptionist._id.toString(),
       lines: [{ kind: 'product', refId: w.retail._id.toString(), qty: 1 }],
-      billDiscount: { type: 'pct', value: 1500 }, payments: [{ mode: 'cash', amountPaise: 50200 }],
+      billDiscount: { type: 'pct', value: 1500 }, payments: [{ mode: 'cash', amountPaise: 42500 }],
     });
     const list = await as(w.tokens.manager).get('/approvals');
     expect(list.body.map((b: any) => b._id)).toContain(r.body._id);
@@ -373,7 +373,7 @@ describe('Billing — discounts and approvals', () => {
     const r = await as(w.tokens.branchA).post(`/branches/${w.branchA._id}/bills`, {
       customerId: w.customer._id.toString(), billedByStaffId: w.receptionist._id.toString(),
       lines: [{ kind: 'product', refId: w.retail._id.toString(), qty: 1 }],
-      billDiscount: { type: 'pct', value: 1500 }, payments: [{ mode: 'cash', amountPaise: 50200 }],
+      billDiscount: { type: 'pct', value: 1500 }, payments: [{ mode: 'cash', amountPaise: 42500 }],
     });
     const rej = await as(w.tokens.manager).post(`/bills/${r.body._id}/decide`, { decision: 'reject', reason: 'Too much' });
     expect(rej.body.status).toBe('rejected');

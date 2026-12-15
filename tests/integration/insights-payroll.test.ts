@@ -33,7 +33,7 @@ describe('Phase 4: dashboard', () => {
     }); // held for approval
     const d = await as(w.tokens.owner).get('/dashboard');
     expect(d.status).toBe(200);
-    expect(d.body.today).toMatchObject({ billsCount: 2, salesPaise: 200000, collections: { cash: 118000, upi: 100000, card: 0, wallet: 0 } });
+    expect(d.body.today).toMatchObject({ billsCount: 2, salesPaise: 200000, collections: { cash: 118000, upi: 100000, card: 0, bank: 0 } });
     expect(d.body.pendingApprovalsCount).toBe(1);
     expect(d.body.openDuesPaise).toBe(18000);
     expect(d.body.last7Days).toHaveLength(7);
@@ -96,11 +96,11 @@ describe('Phase 4: reports', () => {
 
   it('expenses P&L: revenue − product cost − consumables − commission − expenses', async () => {
     await as(w.tokens.owner).post(`/branches/${w.branchA._id}/bills`, {
-      customerId: w.customer._id.toString(), lines: [{ kind: 'product', refId: w.retail._id.toString(), qty: 1 }], payments: [{ mode: 'cash', amountPaise: 59000 }],
+      customerId: w.customer._id.toString(), lines: [{ kind: 'product', refId: w.retail._id.toString(), qty: 1 }], payments: [{ mode: 'cash', amountPaise: 50000 }],
     });
     await as(w.tokens.owner).post(`/branches/${w.branchA._id}/expenses`, { category: 'tea_snacks', amountPaise: 10000, mode: 'cash', paidFrom: 'till' });
     const r = await as(w.tokens.owner).get(`/reports/expenses-pnl?branchId=${w.branchA._id}&${q}`);
-    expect(r.body.summary).toMatchObject({ revenuePaise: 50000, productCostPaise: 30000, expensesPaise: 10000, netProfitPaise: 10000 });
+    expect(r.body.summary).toMatchObject({ revenuePaise: 42372, productCostPaise: 30000, expensesPaise: 10000, netProfitPaise: 2372 });
   });
 
   it('GSTR-1 has the HSN/SAC summary; customer retention counts first-time customers', async () => {
@@ -137,21 +137,28 @@ describe('Phase 4: payroll', () => {
     w = await seedWorld();
   });
   const ownerCtx = (w: World): any => ({ userId: w.owner._id.toString(), businessId: w.business._id.toString(), role: 'owner', kind: 'tenant', name: 'o', branchIds: [] });
-  const create = (w: World) => as(w.tokens.owner).post(`/branches/${w.branchA._id}/payroll-runs`, { month: MONTH() });
+  const PAY_MONTH = () => {
+    const [y, m] = MONTH().split('-').map(Number);
+    const d = new Date(Date.UTC(y, m - 2, 1));
+    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+  };
+  const create = (w: World, month = MONTH()) => as(w.tokens.owner).post(`/branches/${w.branchA._id}/payroll-runs`, { month });
   const lineOf = (r: any, staffId: any) => r.lines.find((l: any) => String(l.staffId) === String(staffId));
 
   it('approved unpaid leave reduces paid days; days without attendance count as worked', async () => {
-    await Leave.create({ businessId: w.business._id, branchId: w.branchA._id, staffId: w.stylist1._id, from: `${MONTH()}-01`, to: `${MONTH()}-02`, type: 'unpaid', status: 'approved' });
-    const r = await create(w);
+    const pm = PAY_MONTH();
+    await Leave.create({ businessId: w.business._id, branchId: w.branchA._id, staffId: w.stylist1._id, from: `${pm}-01`, to: `${pm}-02`, type: 'unpaid', status: 'approved' });
+    const r = await create(w, pm);
     expect(r.status).toBe(201);
-    const days = getDaysInMonth(MONTH());
+    const days = getDaysInMonth(pm);
     expect(lineOf(r.body, w.stylist1._id)).toMatchObject({ paidDays: days - 2, salaryPaise: Math.round((3000000 * (days - 2)) / days) });
   });
 
   it('a staff member who joined mid-month is paid from their joining date', async () => {
-    await Staff.updateOne({ _id: w.stylist2._id, businessId: w.business._id }, { $set: { joiningDate: `${MONTH()}-11` } });
-    const r = await create(w);
-    const days = getDaysInMonth(MONTH());
+    const pm = PAY_MONTH();
+    await Staff.updateOne({ _id: w.stylist2._id, businessId: w.business._id }, { $set: { joiningDate: `${pm}-11` } });
+    const r = await create(w, pm);
+    const days = getDaysInMonth(pm);
     expect(lineOf(r.body, w.stylist2._id).paidDays).toBe(days - 10);
   });
 
@@ -161,7 +168,7 @@ describe('Phase 4: payroll', () => {
       'payroll.pt': { enabled: true, slabs: [{ uptoPaise: 1000000, amountPaise: 0 }, { uptoPaise: 99999999, amountPaise: 20000 }] },
     } });
     await Staff.updateOne({ _id: w.stylist1._id, businessId: w.business._id }, { $set: { 'statutory.esi': true, 'statutory.pt': true } });
-    const r = await create(w);
+    const r = await create(w, PAY_MONTH());
     expect(lineOf(r.body, w.stylist1._id)).toMatchObject({ esiPaise: 22500, ptPaise: 20000 }); // 0.75% of ₹30,000; ₹200 slab
   });
 

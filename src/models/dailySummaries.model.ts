@@ -8,6 +8,7 @@ export interface IDailySummarySales {
   servicesPaise: number;
   productsPaise: number;
   plansPaise: number;
+  prepaidSoldPaise?: number;
 }
 
 export interface IDailySummaryCounts {
@@ -29,6 +30,7 @@ export interface IDailySummary extends Document<string> {
     cash: number;
     upi: number;
     card: number;
+    bank: number;
     wallet: number;
   };
   refundsPaise: number;
@@ -54,11 +56,13 @@ const dailySummarySchema = new Schema<IDailySummary>(
       servicesPaise: { type: Number, default: 0, required: true },
       productsPaise: { type: Number, default: 0, required: true },
       plansPaise: { type: Number, default: 0, required: true },
+      prepaidSoldPaise: { type: Number, default: 0 },
     },
     collections: {
       cash: { type: Number, default: 0, required: true },
       upi: { type: Number, default: 0, required: true },
       card: { type: Number, default: 0, required: true },
+      bank: { type: Number, default: 0, required: true },
       wallet: { type: Number, default: 0, required: true },
     },
     refundsPaise: { type: Number, default: 0, required: true },

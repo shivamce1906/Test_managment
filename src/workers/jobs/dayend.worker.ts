@@ -16,8 +16,9 @@ import {
   DueReceipt,
   AutomationSend,
 } from '../../models';
-import { logger, getBusinessDate, addDays } from '../../utils';
+import { logger, getBusinessDate, addDays, formatDisplayDate } from '../../utils';
 import { toObjectId } from '../../services';
+import { logAction } from '../../services/audit.service';
 import { whatsappSendQueue } from '../queues';
 
 function isWithinReportWindowIst(dayEndReportTime: string | undefined, now: Date = new Date()): boolean {
@@ -45,6 +46,7 @@ export function createDayEndWorker(): Worker {
         ? await Business.find({ _id: toObjectId(businessId), status: 'active' })
         : await Business.find({ status: 'active' });
 
+      // Owner operational report: intentionally exempt from customer quiet hours (21:00-09:00 IST)
       for (const business of businesses) {
         if (scheduled && !businessId && !isWithinReportWindowIst(business.dayEndReportTime, now)) {
           continue;
@@ -166,9 +168,10 @@ export function createDayEndWorker(): Worker {
             });
           }
 
+          const displayDate = formatDisplayDate(date);
           const reportText = [
             `📊 *DAY END REPORT - ${branch.name}*`,
-            `📅 Date: ${date}`,
+            `📅 Date: ${displayDate}`,
             `🔒 Closure Status: ${closureStatusLabel}`,
             `──────────────────────`,
             `💰 *Collections & Sales:*`,
@@ -215,7 +218,7 @@ export function createDayEndWorker(): Worker {
             templateId: dayEndTpl?._id,
             variables: dayEndTpl ? [
               branch.name,
-              date,
+              displayDate,
               closureStatusLabel,
               (totalRevenuePaise / 100).toFixed(2),
               (cashPaise / 100).toFixed(2),
@@ -237,8 +240,23 @@ export function createDayEndWorker(): Worker {
           await whatsappSendQueue().add(
             'send',
             { messageId: msg._id.toString() },
-            { jobId: msg._id.toString() }
+            { jobId: msg._id.toString(), priority: 1 }
           );
+
+          await logAction({
+            businessId: bId,
+            branchId: branch._id,
+            actorRole: 'system',
+            action: 'dayend.report_queued',
+            targetType: 'dayEndReport',
+            targetId: branch._id,
+            meta: {
+              businessDate: date,
+              messageId: msg._id,
+              kind: msg.kind,
+              templateName: dayEndTpl?.name || null,
+            },
+          }).catch((err) => logger.warn({ err, branchId: branch._id }, 'Could not write dayend report audit log'));
         }
       }
     },

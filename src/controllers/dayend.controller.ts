@@ -14,6 +14,7 @@ import {
   submitDayClosure,
   approveDayClosure,
   reopenDayClosure,
+  getDayEndReportLogs,
 } from '../services';
 
 export class DayendController {
@@ -132,6 +133,17 @@ export class DayendController {
       const result = await reopenDayClosure(req.ctx, req.params.branchId, req.params.date, {
         reason: req.body.reason,
       });
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async getReportLogs(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const branchId = typeof req.query.branchId === 'string' ? req.query.branchId : undefined;
+      const limit = req.query.limit ? Number(req.query.limit) : 30;
+      const result = await getDayEndReportLogs(req.ctx, branchId, limit);
       res.json(result);
     } catch (err) {
       next(err);

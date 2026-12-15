@@ -185,6 +185,11 @@ class InstantBroadcastSocketManager {
         const chatId = data?.chatId;
         const conv = data?.conversation;
         const lastMsg = conv?.lastMessage || {};
+        const route = lastMsg.route || data?.route;
+        if (route === 'OUTGOING') {
+          await emitForChat(config, chatId, 'wa:conversation_update', { chatId, data, numberId: config.numberId });
+          return;
+        }
 
         const fromPhone = lastMsg.sender || conv?.phone || data?.phone || '';
         const text = lastMsg.text || lastMsg.body || '';
@@ -300,7 +305,8 @@ class InstantBroadcastSocketManager {
           const id = String(chat?.chat_id ?? chat?.id);
           if (seen.get(id) === key) return false;
           seen.set(id, key);
-          return Number(last?.timestamp) >= since;
+          const ts = Number(last?.timestamp);
+          return Number.isFinite(ts) ? ts >= since : true;
         });
         if (changed.length) await ingestChatList(config, changed);
       } catch (err: any) {

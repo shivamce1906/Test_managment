@@ -56,7 +56,7 @@ export async function startBackgroundWorkers(): Promise<Worker[]> {
     const overdueCampaigns = await Campaign.find({
       status: 'scheduled',
       scheduledAt: { $lte: new Date() },
-    });
+    }).setOptions({ skipTenantScope: true });
     for (const c of overdueCampaigns) {
       await campaignSendQueue().add(
         'send',

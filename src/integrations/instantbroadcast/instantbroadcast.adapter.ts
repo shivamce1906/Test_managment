@@ -29,6 +29,8 @@ export interface SendMessageResult {
   error?: string;
   /** Set when IB refused a free-text message because the 24-hour window is closed. */
   errorCode?: 'WINDOW_CLOSED';
+  /** True for transient network/429/5xx failures that BullMQ should retry. */
+  retryable?: boolean;
   costPaise?: number;
   lowBalance?: boolean;
 }
@@ -59,7 +61,14 @@ export class InstantBroadcastError extends Error {
 
 // IB pricing seen live (2026-12-07): utility ₹0.38, marketing ₹2.37 per template; session text is free
 // inside the 24-hour window but kept at the old estimate for campaign stats.
-const COST_PAISE = { utility: 38, authentication: 38, marketing: 237, text: 40 } as const;
+export const COST_PAISE = { utility: 38, authentication: 38, marketing: 237, text: 40 } as const;
+
+export function getTemplateCostPaise(category?: string): number {
+  const cat = String(category || 'utility').toLowerCase() as keyof typeof COST_PAISE;
+  return COST_PAISE[cat] ?? COST_PAISE.utility;
+}
+
+const IB_FETCH_TIMEOUT_MS = 15000;
 
 /** Meta template JSON (from get_my_meta_templets) → our template shape. */
 export function mapMetaTemplate(t: any): IbTemplate {
@@ -109,6 +118,7 @@ export class InstantBroadcastAdapter {
     // The token rides in the query as IB requires; the URL is never logged (it would leak the token)
     const response = await fetch(`${this.baseUrl}${path}?token=${encodeURIComponent(integrationToken)}`, {
       headers: { Authorization: `Bearer ${integrationToken}`, Accept: 'application/json' },
+      signal: AbortSignal.timeout(IB_FETCH_TIMEOUT_MS),
     });
     const contentType = response.headers.get('content-type') || '';
     if (!contentType.includes('application/json')) {
@@ -155,6 +165,7 @@ export class InstantBroadcastAdapter {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${token}`,
             },
+            signal: AbortSignal.timeout(IB_FETCH_TIMEOUT_MS),
             body: JSON.stringify({
               sendTo: cleanPhone,
               token,
@@ -173,6 +184,7 @@ export class InstantBroadcastAdapter {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${token}`,
             },
+            signal: AbortSignal.timeout(IB_FETCH_TIMEOUT_MS),
             body: JSON.stringify({
               messageObject: {
                 to: cleanPhone,
@@ -199,14 +211,15 @@ export class InstantBroadcastAdapter {
           };
         }
         const windowClosed = resData.error === 'CUSTOMER_SERVICE_WINDOW_CLOSED';
+        const retryable = !windowClosed && (response.status === 429 || response.status >= 500);
         const error = windowClosed
           ? 'The 24-hour reply window is closed: the customer has not written in the last 24 hours. Send an approved template instead.'
           : resData.message || `Instant Broadcast returned HTTP ${response.status}`;
-        logger.warn({ status: response.status, error, meta: resData.metaResponse?.error }, 'Instant Broadcast rejected the message');
-        return { success: false, status: 'failed', error, ...(windowClosed ? { errorCode: 'WINDOW_CLOSED' as const } : {}) };
+        logger.warn({ status: response.status, retryable, error, meta: resData.metaResponse?.error }, 'Instant Broadcast rejected the message');
+        return { success: false, status: 'failed', retryable, error, ...(windowClosed ? { errorCode: 'WINDOW_CLOSED' as const } : {}) };
       } catch (networkErr: any) {
         logger.warn({ err: networkErr.message }, 'Instant Broadcast API request failed');
-        return { success: false, status: 'failed', error: `Instant Broadcast unreachable: ${networkErr.message}` };
+        return { success: false, status: 'failed', retryable: true, error: `Instant Broadcast unreachable: ${networkErr.message}` };
       }
     }
 
@@ -235,6 +248,7 @@ export class InstantBroadcastAdapter {
       const response = await fetch(`${this.baseUrl}/api/v1/send_templet?token=${encodeURIComponent(apiKey!)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+        signal: AbortSignal.timeout(IB_FETCH_TIMEOUT_MS),
         body: JSON.stringify({ sendTo: '10', token: apiKey, templetName: '__glox_key_check__', exampleArr: [] }),
       });
       const contentType = response.headers.get('content-type') || '';

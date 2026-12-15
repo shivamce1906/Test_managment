@@ -16,7 +16,7 @@ import {
   WaTemplate,
   Campaign,
 } from '../../models';
-import { logger, getBusinessDate, addDays, formatIstTime } from '../../utils';
+import { logger, getBusinessDate, addDays, formatDisplayDate, formatDisplayTime12h } from '../../utils';
 import { toObjectId } from '../../services';
 import { defaultChatBranchId } from '../../services/whatsapp.service';
 import { whatsappSendQueue, campaignSendQueue } from '../queues';
@@ -64,18 +64,22 @@ async function ensureConversation(
   return conversation;
 }
 
-async function canSendMarketingToday(
+async function claimMarketingCap(
   businessId: Types.ObjectId,
   customerId: Types.ObjectId,
   todayDateStr: string,
-  maxMarketingPerDay: number
+  maxMarketingPerDay: number,
+  messageId: Types.ObjectId
 ): Promise<boolean> {
   if (maxMarketingPerDay <= 0) return false;
-  const count = await AutomationSend.countDocuments({
-    businessId,
-    _id: { $regex: `^mktcap:${customerId}:${todayDateStr}:` },
-  });
-  return count < maxMarketingPerDay;
+  const capKey = `mktcap:${businessId}:${customerId}:${todayDateStr}`;
+  try {
+    await AutomationSend.create({ _id: capKey, businessId, messageId, at: new Date() });
+    return true;
+  } catch (err: any) {
+    if (err?.code === 11000) return false;
+    throw err;
+  }
 }
 
 function countTemplateVars(tpl: any): number {
@@ -137,10 +141,15 @@ async function queueAutomationMessage(params: {
   if (!customer || !customer.phone || customer.doNotMessage || customer.waOptIn === false) {
     return false;
   }
-  if (await AutomationSend.findById(dedupeId)) {
-    return false;
+  const msgId = new Types.ObjectId();
+  try {
+    await AutomationSend.create({ _id: dedupeId, businessId, messageId: msgId, at: new Date() });
+  } catch (err: any) {
+    if (err?.code === 11000) return false;
+    throw err;
   }
-  if (isMarketing && !(await canSendMarketingToday(businessId, customer._id, todayDateStr, maxMarketingPerDay))) {
+  if (isMarketing && !(await claimMarketingCap(businessId, customer._id, todayDateStr, maxMarketingPerDay, msgId))) {
+    await AutomationSend.deleteOne({ _id: dedupeId }).catch(() => {});
     return false;
   }
 
@@ -161,6 +170,7 @@ async function queueAutomationMessage(params: {
       : undefined;
 
   const msg = await WaMessage.create({
+    _id: msgId,
     businessId,
     conversationId: conversation._id,
     direction: 'out',
@@ -173,26 +183,10 @@ async function queueAutomationMessage(params: {
     status: 'queued',
   });
 
-  await AutomationSend.create({
-    _id: dedupeId,
-    businessId,
-    messageId: msg._id,
-    at: new Date(),
-  });
-
-  if (isMarketing) {
-    await AutomationSend.create({
-      _id: `mktcap:${customer._id}:${todayDateStr}:${msg._id}`,
-      businessId,
-      messageId: msg._id,
-      at: new Date(),
-    });
-  }
-
   await whatsappSendQueue().add(
     'send',
     { messageId: msg._id.toString() },
-    { jobId: msg._id.toString() }
+    { jobId: msg._id.toString(), priority: isMarketing ? 8 : 2 }
   );
   return true;
 }
@@ -218,27 +212,30 @@ export function createAutomationWorker(): Worker {
         const now = new Date();
         const todayDateStr = getBusinessDate(now);
         const tomorrowDateStr = addDays(todayDateStr, 1);
-        const maxMarketingPerDay = business.automationGuards?.maxMarketingPerDay ?? 1;
+        const maxMarketingPerDay = Math.min(1, Math.max(0, business.automationGuards?.maxMarketingPerDay ?? 1));
         const isQuietHours = isQuietHoursIst(business.automationGuards, now);
 
         const automations = await Automation.find({ businessId: bId });
         const autoByKey = new Map(automations.map((a) => [a.key, a]));
 
-        // Dispatch any overdue scheduled campaigns that were missed (reconciliation)
+        // Dispatch any overdue scheduled campaigns (or stuck 'sending' campaigns whose queuing never finished)
         try {
+          const fiveMinsAgo = new Date(now.getTime() - 5 * 60 * 1000);
           const dueCampaigns = await Campaign.find({
             businessId: bId,
-            status: 'scheduled',
-            scheduledAt: { $lte: now },
+            $or: [
+              { status: 'scheduled', scheduledAt: { $lte: now } },
+              { status: 'sending', queuedAt: { $exists: false }, updatedAt: { $lte: fiveMinsAgo } },
+            ],
           });
 
           for (const camp of dueCampaigns) {
             await campaignSendQueue().add(
               'send',
               { campaignId: camp._id.toString(), businessId: bId.toString() },
-              { jobId: `campaign_scan_${camp._id}_${Date.now()}` }
+              { jobId: `campaign_scan_${camp._id}_${Math.floor(now.getTime() / 60000)}` }
             );
-            logger.info({ campaignId: camp._id, businessId: bId }, 'Recovered and dispatched due scheduled campaign in automation scan');
+            logger.info({ campaignId: camp._id, businessId: bId }, 'Recovered and dispatched due/stalled campaign in automation scan');
           }
         } catch (campErr) {
           logger.warn({ err: campErr, businessId: bId }, 'Notice: Error scanning due scheduled campaigns');
@@ -274,9 +271,9 @@ export function createAutomationWorker(): Worker {
             if (!cust) continue;
 
             const branch = await Branch.findOne({ _id: appt.branchId, businessId: bId }).select('name').lean();
-            const salonName = branch?.name || business.name || 'our salon';
-            const dateStr = appt.businessDate || getBusinessDate(appt.start);
-            const timeStr = formatIstTime(appt.start);
+            const salonName = business.name || branch?.name || 'our salon';
+            const dateStr = formatDisplayDate(appt.businessDate || appt.start);
+            const timeStr = formatDisplayTime12h(appt.start);
             const reminderText = is24h
               ? `Hi ${cust.name}, reminder: your appointment at ${salonName} is tomorrow (${dateStr}) at ${timeStr}.`
               : `Hi ${cust.name}, reminder: your appointment at ${salonName} is today (${dateStr}) at ${timeStr}.`;
@@ -516,7 +513,8 @@ export function createAutomationWorker(): Worker {
             const cust = await Customer.findOne({ _id: plan.customerId, businessId: bId });
             if (!cust) continue;
 
-            const text = `Hi ${cust.name}, your ${plan.planSnap?.name || 'membership'} at ${business.name} expires on ${plan.validTill}. Renew today to continue enjoying your benefits!`;
+            const validTillDisplay = formatDisplayDate(plan.validTill);
+            const text = `Hi ${cust.name}, your ${plan.planSnap?.name || 'membership'} at ${business.name} expires on ${validTillDisplay}. Renew today to continue enjoying your benefits!`;
             await queueAutomationMessage({
               businessId: bId,
               waNumber,
@@ -525,7 +523,7 @@ export function createAutomationWorker(): Worker {
               dedupeId: `membership_expiry:${plan._id}:${todayDateStr.slice(0, 7)}`,
               originId: plan._id,
               templateId: membershipAuto.templateId,
-              variables: [cust.name, plan.planSnap?.name || 'Membership', plan.validTill],
+              variables: [cust.name, plan.planSnap?.name || 'Membership', validTillDisplay],
               text,
               isMarketing: false, // service notice: not counted against the daily marketing cap
               todayDateStr,
@@ -550,7 +548,8 @@ export function createAutomationWorker(): Worker {
             const cust = await Customer.findOne({ _id: plan.customerId, businessId: bId });
             if (!cust) continue;
 
-            const text = `Hi ${cust.name}, you have 1 session remaining in your ${plan.planSnap?.name || 'package'} at ${business.name} (valid till ${plan.validTill}). Book now before it expires!`;
+            const validTillDisplay = formatDisplayDate(plan.validTill);
+            const text = `Hi ${cust.name}, you have 1 session remaining in your ${plan.planSnap?.name || 'package'} at ${business.name} (valid till ${validTillDisplay}). Book now before it expires!`;
             await queueAutomationMessage({
               businessId: bId,
               waNumber,
@@ -559,7 +558,7 @@ export function createAutomationWorker(): Worker {
               dedupeId: `package_last_session:${plan._id}:${lastSessionEntry.serviceId}`,
               originId: plan._id,
               templateId: packageLastAuto.templateId,
-              variables: [cust.name, plan.planSnap?.name || 'Package', plan.validTill],
+              variables: [cust.name, plan.planSnap?.name || 'Package', validTillDisplay],
               text,
               isMarketing: false, // service notice: not counted against the daily marketing cap
               todayDateStr,

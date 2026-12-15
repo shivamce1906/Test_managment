@@ -1047,3 +1047,46 @@ export async function reopenDayClosure(
 
   return closure;
 }
+
+export async function getDayEndReportLogs(ctx: RequestContext, branchId?: string, limit = 30) {
+  if (!ctx.businessId) {
+    throw new AppError(400, ErrorCode.TENANT_SCOPE_MISSING, 'Business context missing');
+  }
+  const businessId = toObjectId(ctx.businessId);
+  const { AutomationSend, WaMessage, Branch } = await import('../models');
+
+  const safeLimit = Math.min(Math.max(Number(limit) || 30, 1), 100);
+  const prefix = branchId ? `^dayend_report:${branchId}:` : '^dayend_report:';
+  const sends = await AutomationSend.find({ businessId, _id: { $regex: prefix } })
+    .sort({ at: -1 })
+    .limit(safeLimit)
+    .lean();
+
+  if (sends.length === 0) return [];
+
+  const messageIds = sends.map((s) => s.messageId);
+  const [messages, branches] = await Promise.all([
+    WaMessage.find({ _id: { $in: messageIds }, businessId }).select('status error kind createdAt updatedAt').lean(),
+    Branch.find({ businessId }).select('name').lean(),
+  ]);
+
+  const msgById = new Map(messages.map((m) => [m._id.toString(), m]));
+  const branchById = new Map(branches.map((b) => [b._id.toString(), b.name]));
+
+  return sends.map((s) => {
+    const [, brId = '', dateStr = ''] = String(s._id).split(':');
+    const msg = msgById.get(s.messageId.toString());
+    return {
+      id: s._id,
+      branchId: brId,
+      branchName: branchById.get(brId) || 'Branch',
+      businessDate: dateStr,
+      messageId: s.messageId,
+      status: msg?.status || 'unknown',
+      error: msg?.error || null,
+      kind: msg?.kind || null,
+      queuedAt: s.at,
+      updatedAt: msg?.updatedAt || s.at,
+    };
+  });
+}

@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { objectIdSchema } from './common.schema';
 
 export const createExpenseSchema = z.object({
-  category: z.enum(['rent', 'electricity', 'salary_advance', 'tea_snacks', 'repairs', 'marketing', 'other']),
+  category: z.enum(['rent', 'electricity', 'tea_snacks', 'repairs', 'marketing', 'other']),
   amountPaise: z.number().int().positive('Amount must be positive'),
   mode: z.enum(['cash', 'upi', 'card', 'bank']),
   paidFrom: z.enum(['till', 'petty_cash', 'bank']),
@@ -15,7 +15,7 @@ export const createExpenseSchema = z.object({
 export const updateExpenseSchema = createExpenseSchema.partial();
 
 export const createRecurringExpenseSchema = z.object({
-  category: z.enum(['rent', 'electricity', 'salary_advance', 'tea_snacks', 'repairs', 'marketing', 'other']),
+  category: z.enum(['rent', 'electricity', 'tea_snacks', 'repairs', 'marketing', 'other']),
   amountPaise: z.number().int().positive(),
   dayOfMonth: z.number().int().min(1).max(31),
   active: z.boolean().default(true),

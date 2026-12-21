@@ -49,6 +49,7 @@ function buildSessionConfig(ctx: RequestContext, b: any) {
       expiryDays: b.loyalty?.expiryDays ?? 0,
     },
     payroll: { pf: b.payroll?.pf?.enabled ?? false, esi: b.payroll?.esi?.enabled ?? false, pt: b.payroll?.pt?.enabled ?? false },
+    staffDesignations: b.staffDesignations || ['stylist', 'senior_stylist', 'artist', 'beautician', 'receptionist', 'manager', 'helper', 'other'],
   };
 }
 

@@ -23,5 +23,10 @@ export const markPayrollPaidSchema = z.object({
   date: isoDateSchema,
 });
 
+export const unmarkPayrollPaidSchema = z.object({
+  staffIds: z.array(objectIdSchema).optional(),
+  reason: z.string().trim().min(1).optional(),
+});
+
 export const payrollRunsQuerySchema = z.object({ year: z.string().regex(/^\d{4}$/).optional() });
 export const payslipParamsSchema = z.object({ id: objectIdSchema, staffId: objectIdSchema });

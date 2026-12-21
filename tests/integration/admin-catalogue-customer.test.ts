@@ -231,7 +231,7 @@ describe('Customer CRM (PRD §6)', () => {
   it('creates a customer with profile fields and tags', async () => {
     const r = await as(w.tokens.branchA).post('/customers', { name: 'Meera', phone: '9820000000', dob: '1995-02-14', tags: ['VIP'], source: 'referral' });
     expect(r.status).toBe(201);
-    expect(r.body).toMatchObject({ phone: '+919820000000', tags: ['VIP'], source: 'referral' });
+    expect(r.body).toMatchObject({ phone: '+919820000000', tags: ['vip'], source: 'referral' });
   });
 
   it('invalid date of birth (2026-02-30) -> 400', async () => {

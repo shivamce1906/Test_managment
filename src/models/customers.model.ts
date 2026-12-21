@@ -68,7 +68,11 @@ const customerSchema = new Schema<ICustomer>(
     },
     source: { type: String, enum: ['walk_in', 'phone', 'whatsapp', 'referral', 'import'], default: 'walk_in', required: true },
     referredBy: { type: Schema.Types.ObjectId, ref: 'customers' },
-    tags: [{ type: String }],
+    tags: {
+      type: [{ type: String }],
+      set: (vals: string[]) =>
+        Array.isArray(vals) ? [...new Set(vals.map((t) => String(t).trim().toLowerCase()).filter(Boolean))] : [],
+    },
     waOptIn: { type: Boolean, default: true, required: true },
     doNotMessage: { type: Boolean, default: false, required: true },
     notes: { type: String },

@@ -7,12 +7,14 @@ import {
   Bill,
   Branch,
   Staff,
+  StockBalance,
+  StockMovement,
   ICategory,
   IService,
   IProduct,
   IVendor,
 } from '../models';
-import { AppError } from '../utils';
+import { AppError, getBusinessDate } from '../utils';
 import { RequestContext, toObjectId } from './context';
 import { auditService } from './audit.service';
 import { assertRefsInBusiness } from './tenant-refs';
@@ -156,6 +158,12 @@ export class CatalogueService {
       gender: data.gender,
       basePricePaise: data.basePricePaise,
       durationMin: data.durationMin,
+      variants: (data.variants || []).map((v: any) => ({
+        name: v.name,
+        pricePaise: v.pricePaise,
+        durationMin: v.durationMin,
+        active: v.active !== undefined ? v.active : true,
+      })),
       branchPrices: (data.branchPrices || []).map((bp: any) => ({
         branchId: toObjectId(bp.branchId),
         pricePaise: bp.pricePaise,
@@ -228,6 +236,15 @@ export class CatalogueService {
       if (updates.gender) service.gender = updates.gender;
       if (updates.basePricePaise !== undefined) service.basePricePaise = updates.basePricePaise;
       if (updates.durationMin !== undefined) service.durationMin = updates.durationMin;
+      if (updates.variants !== undefined) {
+        (service as any).variants = updates.variants.map((v: any) => ({
+          ...(v._id ? { _id: toObjectId(v._id) } : {}),
+          name: v.name,
+          pricePaise: v.pricePaise,
+          durationMin: v.durationMin,
+          active: v.active !== undefined ? v.active : true,
+        }));
+      }
       if (updates.branchPrices) {
         service.branchPrices = updates.branchPrices.map((bp: any) => ({
           branchId: toObjectId(bp.branchId),
@@ -543,6 +560,16 @@ export class CatalogueService {
     }
 
     const businessId = toObjectId(ctx.businessId!);
+    if (data.mrpPaise !== undefined && data.sellingPricePaise !== undefined && data.sellingPricePaise > data.mrpPaise) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'Selling price cannot exceed MRP');
+    }
+    if (data.preferredVendorId) {
+      await assertRefsInBusiness(Vendor, businessId, [data.preferredVendorId], 'vendors');
+    }
+    if (data.openingStock?.length) {
+      await assertRefsInBusiness(Branch, businessId, data.openingStock.map((o: any) => o.branchId), 'branches');
+    }
+
     const product = new Product({
       businessId,
       name: data.name,
@@ -562,9 +589,41 @@ export class CatalogueService {
         branchId: toObjectId(rl.branchId),
         qty: rl.qty,
       })),
+      preferredVendorId: data.preferredVendorId ? toObjectId(data.preferredVendorId) : undefined,
       active: data.active !== undefined ? data.active : true,
     });
     await product.save();
+
+    if (data.openingStock?.length) {
+      const businessDate = getBusinessDate();
+      const unitCost = (product.purchasePricePaise || 0) / (product.unitsPerPurchase || 1);
+      for (const entry of data.openingStock) {
+        if (!entry.qty || entry.qty <= 0) continue;
+        const pool = entry.pool || (product.type === 'consumable' ? 'consumable' : 'retail');
+        if (product.type !== 'both' && pool !== product.type) {
+          throw new AppError(422, 'VALIDATION_ERROR', `Opening stock pool "${pool}" is invalid for product type "${product.type}"`);
+        }
+        const branchId = toObjectId(entry.branchId);
+        await StockBalance.findOneAndUpdate(
+          { businessId, branchId, productId: product._id, pool },
+          { $inc: { qty: entry.qty }, $set: { lastMovementAt: new Date() } },
+          { upsert: true }
+        );
+        await StockMovement.create({
+          businessId,
+          branchId,
+          productId: product._id,
+          pool,
+          type: 'adjust',
+          qty: entry.qty,
+          costPaise: Math.round(unitCost * entry.qty),
+          reason: 'Opening stock',
+          businessDate,
+          createdBy: toObjectId(ctx.userId),
+          updatedBy: toObjectId(ctx.userId),
+        });
+      }
+    }
 
     await auditService.logAction({
       ctx,
@@ -588,8 +647,21 @@ export class CatalogueService {
       throw new AppError(404, 'NOT_FOUND', 'Product not found');
     }
 
+    const nextMrp = updates.mrpPaise !== undefined ? updates.mrpPaise : product.mrpPaise;
+    const nextSell = updates.sellingPricePaise !== undefined ? updates.sellingPricePaise : product.sellingPricePaise;
+    if (nextMrp !== undefined && nextMrp !== null && nextSell !== undefined && nextSell !== null && nextSell > nextMrp) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'Selling price cannot exceed MRP');
+    }
+    if (updates.preferredVendorId) {
+      await assertRefsInBusiness(Vendor, businessId, [updates.preferredVendorId], 'vendors');
+    }
+
     const before = product.toObject();
-    Object.assign(product, updates);
+    const { preferredVendorId, ...restUpdates } = updates;
+    Object.assign(product, restUpdates);
+    if (preferredVendorId !== undefined) {
+      product.preferredVendorId = preferredVendorId ? toObjectId(preferredVendorId) : undefined;
+    }
     if (updates.reorderLevels) {
       product.reorderLevels = updates.reorderLevels.map((rl: any) => ({
         branchId: toObjectId(rl.branchId),

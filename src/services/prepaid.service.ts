@@ -70,6 +70,9 @@ export async function updatePlan(
     await assertRefsInBusiness(Branch, ctx.businessId, input.branchScope, 'branches');
     plan.branchScope = input.branchScope.map(toObjectId) as any;
   }
+  if (input.saleCommission !== undefined) {
+    plan.saleCommission = input.saleCommission ?? undefined;
+  }
   (plan as any).updatedBy = toObjectId(ctx.userId);
 
   await plan.save();

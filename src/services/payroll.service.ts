@@ -20,6 +20,7 @@ import {
   createPayrollRunSchema,
   adjustPayrollLineSchema,
   markPayrollPaidSchema,
+  unmarkPayrollPaidSchema,
 } from '../validations';
 
 /** Bills whose commission and tips count towards payroll (a cancelled bill's do not). */
@@ -60,14 +61,15 @@ function datesBetween(from: string, to: string): string[] {
 
 /**
  * Builds (or rebuilds) the draft for a branch and month. Per staff member:
- * - paid days = days employed in the month − absent − ½ × half days − approved unpaid leave
- *   (days without an attendance record count as worked);
+ * - paid days up to today (future dates after today only count if attendance is explicitly marked),
+ *   minus absent / ½ × half-day / approved unpaid leave; mid-month runs are flagged as projections;
  * - salary = monthly salary × paid days ÷ days in month;
- * - commission and payroll tips from this month's bills of the branch;
+ * - net commission (after line refunds) and payroll tips from this month's bills plus any unsettled
+ *   bills created after an earlier month's payroll was locked (J-2);
+ * - per-bill commission breakdown stored on each line (P2-17);
  * - overtime at overtimePerHourPaise, in half-hour steps;
  * - open advances recovered up to recoveryPerMonthPaise;
- * - PF / ESI / PT only when switched on for the business AND for the staff member, using the
- *   business's rates, wage ceilings and PT slabs.
+ * - PF / ESI / PT when switched on for both business and staff.
  */
 export async function createMonthlyRun(
   ctx: RequestContext,
@@ -78,12 +80,14 @@ export async function createMonthlyRun(
     throw new AppError(400, ErrorCode.TENANT_SCOPE_MISSING, 'Business context missing');
   }
   const businessId = toObjectId(ctx.businessId);
+  const brId = toObjectId(branchId);
   const { month } = input;
-  if (month > getBusinessDate().slice(0, 7)) {
+  const today = getBusinessDate();
+  if (month > today.slice(0, 7)) {
     throw new AppError(422, ErrorCode.VALIDATION_ERROR, 'Payroll cannot be run for a future month', { fields: { month: 'Future month' } });
   }
 
-  const existing = await PayrollRun.findOne({ businessId, branchId: toObjectId(branchId), month });
+  const existing = await PayrollRun.findOne({ businessId, branchId: brId, month });
   if (existing && (existing.status === 'locked' || existing.status === 'paid')) {
     throw new AppError(409, ErrorCode.PAYROLL_LOCKED, `Payroll for ${month} is already ${existing.status}`);
   }
@@ -91,28 +95,52 @@ export async function createMonthlyRun(
   const totalDays = getDaysInMonth(month);
   const monthStart = `${month}-01`;
   const monthEnd = `${month}-${String(totalDays).padStart(2, '0')}`;
+  const isMidMonth = month === today.slice(0, 7) && today < monthEnd;
 
-  const [business, staffList, bills] = await Promise.all([
+  const [business, staffList, monthBills, earlierLockedRuns] = await Promise.all([
     Business.findById(businessId).select('payroll'),
-    // Active staff, plus anyone who left during this month (paid up to their exit date)
     Staff.find({
       businessId,
-      branchId: toObjectId(branchId),
+      branchId: brId,
       joiningDate: { $lte: monthEnd },
       $or: [{ status: 'active' }, { exitDate: { $gte: monthStart } }],
     }).sort({ name: 1 }),
     Bill.find({
       businessId,
-      branchId: toObjectId(branchId),
+      branchId: brId,
       businessDate: { $gte: monthStart, $lte: monthEnd },
       status: { $in: PAYROLL_BILL_STATUSES },
+      $or: [{ payrollRunId: { $exists: false } }, { payrollRunId: null }, ...(existing ? [{ payrollRunId: existing._id }] : [])],
     }),
+    PayrollRun.find({
+      businessId,
+      branchId: brId,
+      month: { $lt: month },
+      status: { $in: ['locked', 'paid'] },
+    }).select('month').lean(),
   ]);
+
+  const lockedEarlierMonths = earlierLockedRuns.map((r) => r.month);
+  const carriedBills = lockedEarlierMonths.length
+    ? await Bill.find({
+        businessId,
+        branchId: brId,
+        businessDate: { $lt: monthStart },
+        status: { $in: PAYROLL_BILL_STATUSES },
+        $or: [{ payrollRunId: { $exists: false } }, { payrollRunId: null }],
+      }).then((bs) => bs.filter((b) => lockedEarlierMonths.includes(b.businessDate.slice(0, 7))))
+    : [];
+
+  const allBills = [
+    ...monthBills.map((b) => ({ bill: b, carriedForward: false })),
+    ...carriedBills.map((b) => ({ bill: b, carriedForward: true })),
+  ];
+
   const payroll: any = business?.payroll || {};
 
   const lines: any[] = [];
   for (const staff of staffList) {
-    // 1. Paid days within the employment window
+    // 1. Paid days within employment window; unrecorded future dates > today are not paid (P0-10)
     const from = staff.joiningDate > monthStart ? staff.joiningDate : monthStart;
     const to = staff.exitDate && staff.exitDate < monthEnd ? staff.exitDate : monthEnd;
     const employed = new Set(datesBetween(from, to));
@@ -121,7 +149,8 @@ export async function createMonthlyRun(
       Attendance.find({ businessId, staffId: staff._id, businessDate: { $gte: monthStart, $lte: monthEnd } }),
       Leave.find({ businessId, staffId: staff._id, status: 'approved', type: 'unpaid', from: { $lte: monthEnd }, to: { $gte: monthStart } }),
     ]);
-    const unpaid = new Map<string, number>(); // date -> unpaid fraction (1 or 0.5)
+    const attendanceDates = new Set(attendance.map((a) => a.businessDate));
+    const unpaid = new Map<string, number>();
     for (const a of attendance) {
       if (!employed.has(a.businessDate)) continue;
       if (a.status === 'absent') unpaid.set(a.businessDate, 1);
@@ -132,19 +161,43 @@ export async function createMonthlyRun(
         if (employed.has(d)) unpaid.set(d, 1);
       }
     }
+    if (isMidMonth) {
+      for (const d of employed) {
+        if (d > today && !attendanceDates.has(d)) {
+          unpaid.set(d, 1);
+        }
+      }
+    }
+
     const paidDays = Math.max(0, employed.size - [...unpaid.values()].reduce((a, b) => a + b, 0));
     const overtimeMin = attendance.reduce((a, r) => a + (r.overtimeMin || 0), 0);
 
     const baseSalaryPaise = staff.salary.type === 'monthly' ? staff.salary.amountPaise : 0;
     const salaryPaise = Math.round((baseSalaryPaise * paidDays) / totalDays);
 
-    // 2. Commission and payroll tips
+    // 2. Net commission (after line-level refunds), per-bill breakdown (P2-17), and payroll tips
     let commissionPaise = 0;
     let tipsPaise = 0;
-    for (const bill of bills) {
+    const commissionBreakdown: any[] = [];
+    for (const { bill, carriedForward } of allBills) {
       for (const line of bill.lines) {
         for (const st of line.staff || []) {
-          if (st.staffId?.equals(staff._id)) commissionPaise += st.commissionPaise || 0;
+          if (st.staffId?.equals(staff._id)) {
+            const netComm = Math.max(0, (st.commissionPaise || 0) - ((st as any).refundedCommissionPaise || 0));
+            commissionPaise += netComm;
+            if (netComm > 0) {
+              commissionBreakdown.push({
+                billId: bill._id,
+                invoiceNo: bill.invoiceNo,
+                businessDate: bill.businessDate,
+                customerName: bill.customerSnap?.name,
+                lineName: line.name,
+                kind: line.kind,
+                commissionPaise: netComm,
+                carriedForward,
+              });
+            }
+          }
         }
       }
       for (const tip of bill.tips || []) {
@@ -187,6 +240,7 @@ export async function createMonthlyRun(
       paidDays,
       salaryPaise,
       commissionPaise,
+      commissionBreakdown,
       overtimePaise,
       tipsPaise,
       incentivesPaise: 0,
@@ -200,9 +254,11 @@ export async function createMonthlyRun(
     });
   }
 
-  const run: any = existing || new PayrollRun({ businessId, branchId: toObjectId(branchId), month, createdBy: toObjectId(ctx.userId) });
+  const run: any = existing || new PayrollRun({ businessId, branchId: brId, month, createdBy: toObjectId(ctx.userId) });
   run.lines = lines;
   run.status = 'draft';
+  run.isProjection = isMidMonth;
+  run.paidThroughDate = isMidMonth ? today : monthEnd;
   run.generatedAt = new Date();
   run.updatedBy = toObjectId(ctx.userId);
   setTotals(run);
@@ -210,22 +266,18 @@ export async function createMonthlyRun(
 
   await logAction({
     businessId,
-    branchId: toObjectId(branchId),
+    branchId: brId,
     actorId: toObjectId(ctx.userId),
     actorRole: ctx.role,
     action: existing ? 'payroll.draft_regenerated' : 'payroll.draft_created',
     targetType: 'payrollRun',
     targetId: run._id,
-    meta: { month, totalStaff: lines.length, netPaise: run.totals.netPaise },
+    meta: { month, totalStaff: lines.length, netPaise: run.totals.netPaise, isProjection: isMidMonth },
   });
 
   return run;
 }
 
-/**
- * Manual change to one line (bonus, extra deduction, correction). Allowed on draft and reviewed
- * runs; the reason is kept on the line and in the audit log.
- */
 export async function adjustPayrollLine(
   ctx: RequestContext,
   runId: string | Types.ObjectId,
@@ -289,8 +341,8 @@ export async function reviewRun(ctx: RequestContext, runId: string | Types.Objec
 
 /**
  * Locks a run (owner). Refused when any bill or attendance of that branch and month changed after
- * the draft was generated: regenerate first. Locking recovers the advances and freezes the month's
- * bills (they can no longer be edited or cancelled).
+ * the draft was generated: regenerate first. Stamps included bills with payrollRunId so later bills
+ * in the same month remain editable and carry forward into next month (P1-4, J-2).
  */
 export async function lockRun(ctx: RequestContext, runId: string | Types.ObjectId) {
   const businessId = toObjectId(ctx.businessId!);
@@ -313,6 +365,34 @@ export async function lockRun(ctx: RequestContext, runId: string | Types.ObjectI
         409,
         ErrorCode.PAYROLL_STALE,
         `${staleBill ? 'Bills' : 'Attendance'} changed after this draft was generated. Regenerate the draft, then lock it.`
+      );
+    }
+
+    // Stamp all bills captured in this run (including carried-forward bills from earlier locked months)
+    const monthStart = `${run.month}-01`;
+    const monthEnd = `${run.month}-${String(getDaysInMonth(run.month)).padStart(2, '0')}`;
+    const capturedIds = new Set<string>();
+    for (const line of run.lines) {
+      for (const item of (line as any).commissionBreakdown || []) {
+        if (item.billId) capturedIds.add(String(item.billId));
+      }
+    }
+    const monthBillDocs = await Bill.find({
+      businessId,
+      branchId: run.branchId,
+      businessDate: { $gte: monthStart, $lte: monthEnd },
+      status: { $in: PAYROLL_BILL_STATUSES },
+      $or: [{ payrollRunId: { $exists: false } }, { payrollRunId: null }],
+    })
+      .select('_id')
+      .session(session);
+    for (const b of monthBillDocs) capturedIds.add(b._id.toString());
+
+    if (capturedIds.size > 0) {
+      await Bill.updateMany(
+        { _id: { $in: [...capturedIds].map(toObjectId) }, businessId },
+        { $set: { payrollRunId: run._id } },
+        { session }
       );
     }
 
@@ -352,9 +432,6 @@ export async function lockRun(ctx: RequestContext, runId: string | Types.ObjectI
   });
 }
 
-/**
- * Records salary payment for some or all staff of a locked run; the run becomes paid when everyone is.
- */
 export async function markPaid(
   ctx: RequestContext,
   runId: string | Types.ObjectId,
@@ -393,8 +470,60 @@ export async function markPaid(
   return run;
 }
 
+/**
+ * Reverses mark-paid while unreconciled, returning affected lines to unpaid and status to 'locked' (P1-8).
+ */
+export async function unmarkPaid(
+  ctx: RequestContext,
+  runId: string | Types.ObjectId,
+  input: z.infer<typeof unmarkPayrollPaidSchema> = {}
+) {
+  const run = await loadRun(ctx, runId);
+  if (run.status !== 'paid' && run.status !== 'locked') {
+    throw new AppError(422, ErrorCode.INVALID_TRANSITION, 'Only a locked or paid run can have salary payments reversed');
+  }
+
+  const targetIds = input.staffIds?.length ? new Set(input.staffIds.map(String)) : null;
+  if (targetIds && [...targetIds].some((id) => !run.lines.some((l) => l.staffId.toString() === id))) {
+    throw new AppError(404, ErrorCode.RESOURCE_NOT_FOUND, 'A staff member is not in this payroll run');
+  }
+
+  let reversedCount = 0;
+  for (const line of run.lines) {
+    if (!targetIds || targetIds.has(line.staffId.toString())) {
+      if ((line as any).reconciled) {
+        throw new AppError(422, ErrorCode.INVALID_TRANSITION, `Cannot reverse payment for ${line.staffName}: already reconciled`);
+      }
+      if (line.paid?.date) {
+        line.paid = undefined;
+        reversedCount++;
+      }
+    }
+  }
+  if (reversedCount === 0) {
+    throw new AppError(422, ErrorCode.INVALID_TRANSITION, 'No paid salary lines found to reverse');
+  }
+
+  run.status = 'locked';
+  (run as any).updatedBy = toObjectId(ctx.userId);
+  await run.save();
+
+  await logAction({
+    businessId: toObjectId(ctx.businessId!),
+    branchId: run.branchId,
+    actorId: toObjectId(ctx.userId),
+    actorRole: ctx.role,
+    action: 'payroll.unmarked_paid',
+    targetType: 'payrollRun',
+    targetId: run._id,
+    meta: { staffIds: input.staffIds || 'all', reason: input.reason, reversedCount },
+  });
+
+  return run;
+}
+
 /** Everything a payslip shows, for one staff member of a run. */
-async function payslipData(ctx: RequestContext, run: any, line: any) {
+async function payslipData(_ctx: RequestContext, run: any, line: any) {
   const [business, branch, staff] = await Promise.all([
     Business.findById(run.businessId).select('name address gst'),
     Branch.findOne({ _id: run.branchId, businessId: run.businessId }).select('name address'),
@@ -411,7 +540,6 @@ async function payslipData(ctx: RequestContext, run: any, line: any) {
   };
 }
 
-/** The payslip PDF of one staff member (generated from the run, so it always matches it). */
 export async function getPayslipPdf(ctx: RequestContext, runId: string, staffId: string): Promise<{ filename: string; pdf: Buffer }> {
   const run = await loadRun(ctx, runId);
   if (run.status === 'draft') {
@@ -423,10 +551,6 @@ export async function getPayslipPdf(ctx: RequestContext, runId: string, staffId:
   return { filename: `payslip-${run.month}-${line.staffName.replace(/[^A-Za-z0-9]+/g, '-')}.pdf`, pdf };
 }
 
-/**
- * Generates and stores every payslip of a run (reviewed, locked or paid) and returns one record
- * per staff member with the download path.
- */
 export async function generatePayslipsForRun(ctx: RequestContext, runId: string | Types.ObjectId) {
   const run = await loadRun(ctx, runId);
   if (run.status === 'draft') {
@@ -455,6 +579,7 @@ export async function generatePayslipsForRun(ctx: RequestContext, runId: string 
       ...payslip.toObject(),
       staffName: line.staffName,
       netPaise: line.netPaise,
+      commissionBreakdown: (line as any).commissionBreakdown || [],
       downloadPath: `/payroll-runs/${run._id}/payslips/${line.staffId}/pdf`,
     });
   }
@@ -476,7 +601,6 @@ export async function generatePayslipsForRun(ctx: RequestContext, runId: string 
 export async function getPayrollRuns(ctx: RequestContext, branchId: string | Types.ObjectId, filter: { year?: string } = {}) {
   const query: any = { businessId: toObjectId(ctx.businessId!), branchId: toObjectId(branchId) };
   if (filter.year) query.month = { $regex: `^${filter.year}-` };
-  // The list shows each run's totals; open a run for its lines
   return PayrollRun.find(query).select('-lines').sort({ month: -1 });
 }
 

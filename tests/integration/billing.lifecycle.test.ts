@@ -15,7 +15,7 @@ async function productBill(w: World, token: string, extra: any = {}) {
     customerId: w.customer._id.toString(),
     billedByStaffId: w.receptionist._id.toString(),
     lines: [{ kind: 'product', refId: w.retail._id.toString(), qty: 2 }, serviceLine(w.colour._id, w.stylist1._id)],
-    payments: [{ mode: 'cash', amountPaise: 413000 }],
+    payments: [{ mode: 'cash', amountPaise: 395000 }],
     ...extra,
   });
   return r;
@@ -55,16 +55,16 @@ describe('Bill cancel (PRD §7: never deletes, reverses everything)', () => {
   });
 
   it('cancel refunds a wallet payment back to the wallet', async () => {
-    await Customer.updateOne({ _id: w.customer._id, businessId: w.business._id }, { $set: { walletBalancePaise: 413000 } });
-    const b = await productBill(w, w.tokens.branchA, { payments: [{ mode: 'wallet', amountPaise: 413000 }] });
+    await Customer.updateOne({ _id: w.customer._id, businessId: w.business._id }, { $set: { walletBalancePaise: 395000 } });
+    const b = await productBill(w, w.tokens.branchA, { payments: [{ mode: 'wallet', amountPaise: 395000 }] });
     expect((await cust(w))!.walletBalancePaise).toBe(0);
     await as(w.tokens.manager).post(`/bills/${b.body._id}/cancel`, { reason: 'x' });
-    expect((await cust(w))!.walletBalancePaise).toBe(413000);
+    expect((await cust(w))!.walletBalancePaise).toBe(395000);
     expect(await WalletLedger.countDocuments({ businessId: w.business._id, type: 'reverse' })).toBe(1);
   });
 
   it('cancel voids the due and clears it from the customer', async () => {
-    const b = await productBill(w, w.tokens.owner, { payments: [{ mode: 'cash', amountPaise: 400000 }] });
+    const b = await productBill(w, w.tokens.owner, { payments: [{ mode: 'cash', amountPaise: 382000 }] });
     expect((await cust(w))!.duePaise).toBe(13000);
     await as(w.tokens.owner).post(`/bills/${b.body._id}/cancel`, { reason: 'x' });
     expect((await Due.findOne({ businessId: w.business._id, billId: b.body._id }))!.status).toBe('void');
@@ -96,7 +96,7 @@ describe('Bill cancel (PRD §7: never deletes, reverses everything)', () => {
   });
 
   it('EDGE: cancelling a bill still awaiting approval must not add stock that was never deducted', async () => {
-    const b = await productBill(w, w.tokens.branchA, { billDiscount: { type: 'pct', value: 5000 }, payments: [{ mode: 'cash', amountPaise: 206500 }] });
+    const b = await productBill(w, w.tokens.branchA, { billDiscount: { type: 'pct', value: 5000 }, payments: [{ mode: 'cash', amountPaise: 197500 }] });
     expect(b.body.status).toBe('awaiting_approval');
     expect(await stock(w, w.retail._id, 'retail')).toBe(10);
     await as(w.tokens.manager).post(`/bills/${b.body._id}/cancel`, { reason: 'x' });
@@ -105,7 +105,7 @@ describe('Bill cancel (PRD §7: never deletes, reverses everything)', () => {
   });
 
   it('EDGE: cancelling a rejected bill is not allowed (nothing to reverse)', async () => {
-    const b = await productBill(w, w.tokens.branchA, { billDiscount: { type: 'pct', value: 5000 }, payments: [{ mode: 'cash', amountPaise: 206500 }] });
+    const b = await productBill(w, w.tokens.branchA, { billDiscount: { type: 'pct', value: 5000 }, payments: [{ mode: 'cash', amountPaise: 197500 }] });
     await as(w.tokens.manager).post(`/bills/${b.body._id}/decide`, { decision: 'reject', reason: 'no' });
     const res = await as(w.tokens.manager).post(`/bills/${b.body._id}/cancel`, { reason: 'x' });
     expect(res.status).toBe(422);
@@ -199,7 +199,7 @@ describe('Bill edit (PRD §7: new version, reason mandatory)', () => {
   const edited = (w: World, b: any, extra: any = {}) => ({
     customerId: w.customer._id.toString(),
     lines: [{ kind: 'product', refId: w.retail._id.toString(), qty: 1 }],
-    payments: [{ mode: 'cash', amountPaise: 59000 }],
+    payments: [{ mode: 'cash', amountPaise: 50000 }],
     reason: 'Customer returned one bottle',
     __v: b.__v,
     ...extra,

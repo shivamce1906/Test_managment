@@ -7,7 +7,12 @@ export interface IStaff extends Document {
   branchId: Types.ObjectId;
   name: string;
   phone: string;
-  designation: 'stylist' | 'senior_stylist' | 'beautician' | 'receptionist' | 'manager' | 'helper' | 'other';
+  designation: string;
+  userId?: Types.ObjectId;
+  permissions?: {
+    canBill?: boolean;
+    canSell?: boolean;
+  };
   joiningDate: string;
   exitDate?: string;
   exitReason?: string;
@@ -23,6 +28,7 @@ export interface IStaff extends Document {
       slabs?: { uptoPaise: number; bps: number }[];
     };
     productBps?: number;
+    planSaleBps?: number;
     overtimePerHourPaise?: number;
   };
   statutory: {
@@ -56,8 +62,13 @@ const staffSchema = new Schema<IStaff>(
     phone: { type: String, required: true },
     designation: {
       type: String,
-      enum: ['stylist', 'senior_stylist', 'beautician', 'receptionist', 'manager', 'helper', 'other'],
       required: true,
+      trim: true,
+    },
+    userId: { type: Schema.Types.ObjectId, ref: 'users' },
+    permissions: {
+      canBill: { type: Boolean },
+      canSell: { type: Boolean },
     },
     joiningDate: { type: String, required: true },
     exitDate: { type: String },
@@ -74,6 +85,7 @@ const staffSchema = new Schema<IStaff>(
         slabs: [{ uptoPaise: Number, bps: Number }],
       },
       productBps: { type: Number },
+      planSaleBps: { type: Number },
       overtimePerHourPaise: { type: Number },
     },
     statutory: {

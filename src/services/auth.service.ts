@@ -366,6 +366,7 @@ export class AuthService {
         kind: 'tenant',
         businessId: user.businessId.toString(),
         branchIds: user.branchIds.map((b) => b.toString()),
+        staffId: user.staffId ? user.staffId.toString() : undefined,
         flags: user.flags,
       },
     };

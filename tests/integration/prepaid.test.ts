@@ -265,13 +265,15 @@ describe('Redeeming prepaid instruments', () => {
     const r1 = await billIn(w, {
       lines: [serviceLine(w.haircut._id, w.stylist1._id)],
       redemptions: [{ kind: 'voucher', refId: v._id.toString(), amountPaise: 50000 }],
-      payments: [{ mode: 'cash', amountPaise: 59000 }],
+      payments: [{ mode: 'cash', amountPaise: 68000 }],
     });
-    expect(r1.body.totals.taxablePaise).toBe(50000);
+    expect(r1.status).toBe(201);
+    expect(r1.body.totals.taxablePaise).toBe(100000);
+    expect(r1.body.totals.voucherAppliedPaise).toBe(50000);
     const r2 = await billIn(w, {
       lines: [serviceLine(w.haircut._id, w.stylist1._id)],
       redemptions: [{ kind: 'voucher', refId: v._id.toString(), amountPaise: 50000 }],
-      payments: [{ mode: 'cash', amountPaise: 59000 }],
+      payments: [{ mode: 'cash', amountPaise: 68000 }],
     });
     expect(r2.status).toBe(422);
   });

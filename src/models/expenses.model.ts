@@ -6,7 +6,7 @@ export interface IExpense extends Document {
   businessId: Types.ObjectId;
   branchId: Types.ObjectId;
   businessDate: string;
-  category: 'rent' | 'electricity' | 'salary_advance' | 'tea_snacks' | 'repairs' | 'marketing' | 'other';
+  category: 'rent' | 'electricity' | 'tea_snacks' | 'repairs' | 'marketing' | 'other';
   amountPaise: number;
   mode: 'cash' | 'upi' | 'card' | 'bank';
   paidFrom: 'till' | 'petty_cash' | 'bank';
@@ -25,7 +25,7 @@ const expenseSchema = new Schema<IExpense>(
     businessDate: { type: String, required: true },
     category: {
       type: String,
-      enum: ['rent', 'electricity', 'salary_advance', 'tea_snacks', 'repairs', 'marketing', 'other'],
+      enum: ['rent', 'electricity', 'tea_snacks', 'repairs', 'marketing', 'other'],
       required: true,
     },
     amountPaise: { type: Number, required: true },

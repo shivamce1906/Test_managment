@@ -8,6 +8,10 @@ import {
   Plan,
   Category,
   Branch,
+  Business,
+  Roster,
+  StockBalance,
+  StockMovement,
   WalletLedger,
   withTransaction,
 } from '../models';
@@ -20,12 +24,19 @@ import ExcelJS from 'exceljs';
 const STAFF_DESIGNATIONS = new Set([
   'stylist',
   'senior_stylist',
+  'artist',
   'beautician',
   'receptionist',
   'manager',
   'helper',
   'other',
 ]);
+
+function assertImportAccess(ctx: RequestContext, targetBusinessId: string | Types.ObjectId): void {
+  if (ctx.role === 'super_admin' || ctx.role === 'superadmin') return;
+  if (ctx.role === 'owner' && ctx.businessId && String(targetBusinessId) === ctx.businessId) return;
+  throw new AppError(403, ErrorCode.FORBIDDEN, 'Only Super Admin or Business Owner can run bulk imports');
+}
 
 const PLAN_TYPES = new Set(['membership', 'package', 'wallet_offer', 'voucher']);
 const PRODUCT_TYPES = new Set(['retail', 'consumable', 'both']);
@@ -61,9 +72,7 @@ export async function createImportJob(
   type: 'customers' | 'services' | 'products' | 'staff' | 'plans' | 'wallet',
   fileKey: string
 ) {
-  if (ctx.role !== 'super_admin') {
-    throw new AppError(403, ErrorCode.FORBIDDEN, 'Only Super Admin can initiate data migration imports');
-  }
+  assertImportAccess(ctx, businessId);
 
   const job = await ImportJob.create({
     businessId,
@@ -197,14 +206,11 @@ export async function confirmImportJob(
   ctx: RequestContext,
   jobId: string | Types.ObjectId
 ) {
-  if (ctx.role !== 'super_admin') {
-    throw new AppError(403, ErrorCode.FORBIDDEN, 'Only Super Admin can confirm data migration imports');
-  }
-
   const job = await ImportJob.findById(jobId);
   if (!job) {
     throw new AppError(404, ErrorCode.RESOURCE_NOT_FOUND, 'Import job not found');
   }
+  assertImportAccess(ctx, job.businessId);
 
   if (job.status !== 'ready') {
     throw new AppError(400, ErrorCode.BAD_REQUEST, `Import job is in ${job.status} status and cannot be imported`);
@@ -311,6 +317,15 @@ export async function confirmImportJob(
         }
       }
     } else if (job.type === 'products') {
+      const branches = await Branch.find({ businessId: job.businessId, status: 'active' });
+      const defaultBranch = branches[0];
+      const branchByRef = new Map<string, Types.ObjectId>();
+      for (const b of branches) {
+        branchByRef.set(b.name.toLowerCase(), b._id);
+        if (b.code) branchByRef.set(b.code.toLowerCase(), b._id);
+      }
+      const todayIst = getBusinessDate();
+
       for (const { rowNumber, values } of rows) {
         try {
           const name = cellStr(values[1]);
@@ -327,30 +342,71 @@ export async function confirmImportJob(
           const unitsPerPurchase = !Number.isNaN(uppRaw) && uppRaw > 0 ? Math.round(uppRaw) : 1;
           const sellingRaw = values[7] !== undefined && values[7] !== null ? cellNum(values[7]) : priceNum;
           const pricePaise = rupeesToPaise(priceNum);
+          const sellingPricePaise = !Number.isNaN(sellingRaw) && sellingRaw >= 0 ? rupeesToPaise(sellingRaw) : pricePaise;
+          const openingRaw = values[8] !== undefined && values[8] !== null ? cellNum(values[8]) : 0;
+          const branchRef = cellStr(values[9]).toLowerCase();
+          const mrpRaw = values[10] !== undefined && values[10] !== null ? cellNum(values[10]) : NaN;
+          const sku = cellStr(values[11]) || undefined;
+          const mrpPaise = !Number.isNaN(mrpRaw) && mrpRaw >= 0 ? rupeesToPaise(mrpRaw) : undefined;
+          if (mrpPaise !== undefined && sellingPricePaise > mrpPaise) {
+            throw new Error('Selling price cannot exceed MRP');
+          }
 
-          await Product.create({
+          const prod = await Product.create({
             businessId: job.businessId,
             name,
             type: productType,
+            sku,
             purchaseUnit,
             useUnit,
             unitsPerPurchase,
+            mrpPaise,
             purchasePricePaise: pricePaise,
-            sellingPricePaise: !Number.isNaN(sellingRaw) && sellingRaw >= 0 ? rupeesToPaise(sellingRaw) : pricePaise,
+            sellingPricePaise,
             active: true,
             createdBy: ctx.userId,
             updatedBy: ctx.userId,
           });
+
+          const openingQty = !Number.isNaN(openingRaw) && openingRaw > 0 ? Math.round(openingRaw) : 0;
+          const targetBranchId = (branchRef && branchByRef.get(branchRef)) || defaultBranch?._id;
+          if (openingQty > 0 && targetBranchId) {
+            const pool = productType === 'consumable' ? 'consumable' : 'retail';
+            await StockBalance.findOneAndUpdate(
+              { businessId: job.businessId, branchId: targetBranchId, productId: prod._id, pool },
+              { $inc: { qty: openingQty }, $set: { lastMovementAt: new Date() } },
+              { upsert: true }
+            );
+            await StockMovement.create({
+              businessId: job.businessId,
+              branchId: targetBranchId,
+              productId: prod._id,
+              pool,
+              type: 'imported',
+              qty: openingQty,
+              costPaise: Math.round((pricePaise / unitsPerPurchase) * openingQty),
+              reason: 'Bulk import opening stock',
+              businessDate: todayIst,
+              createdBy: toObjectId(ctx.userId),
+              updatedBy: toObjectId(ctx.userId),
+            });
+          }
           importedCount++;
         } catch (err: any) {
           runtimeErrors.push({ row: rowNumber, message: err.message || 'Product import failed' });
         }
       }
     } else if (job.type === 'staff') {
-      const branches = await Branch.find({ businessId: job.businessId, status: 'active' });
+      const [branches, business] = await Promise.all([
+        Branch.find({ businessId: job.businessId, status: 'active' }),
+        Business.findById(job.businessId).select('staffDesignations').lean(),
+      ]);
       if (branches.length === 0) {
         throw new Error('Business has no active branches for staff import');
       }
+      const allowedDesignations = new Set<string>(
+        (business as any)?.staffDesignations?.length ? (business as any).staffDesignations : [...STAFF_DESIGNATIONS]
+      );
       const defaultBranch = branches[0];
       const branchByName = new Map(branches.map((b) => [b.name.toLowerCase(), b._id]));
       const todayIst = getBusinessDate();
@@ -363,16 +419,14 @@ export async function confirmImportJob(
           const phone = normalizePhone(phoneRaw);
 
           const rawDesig = cellStr(values[3]).toLowerCase();
-          const designation = STAFF_DESIGNATIONS.has(rawDesig)
-            ? (rawDesig as any)
-            : 'stylist';
+          const designation = allowedDesignations.has(rawDesig) ? rawDesig : 'stylist';
           const salaryNum = values[4] !== undefined && values[4] !== null ? cellNum(values[4]) : 0;
           const salaryPaise = !Number.isNaN(salaryNum) && salaryNum > 0 ? rupeesToPaise(salaryNum) : 0;
           const branchRef = cellStr(values[5]).toLowerCase();
           const branchId = (branchRef && branchByName.get(branchRef)) || defaultBranch._id;
           const joiningDate = cellStr(values[6]) || todayIst;
 
-          await Staff.create({
+          const staffDoc = await Staff.create({
             businessId: job.businessId,
             branchId,
             name,
@@ -385,6 +439,15 @@ export async function confirmImportJob(
             },
             statutory: { pf: false, esi: false, pt: false },
             status: 'active',
+            createdBy: ctx.userId,
+            updatedBy: ctx.userId,
+          });
+          await Roster.create({
+            businessId: job.businessId,
+            branchId,
+            staffId: staffDoc._id,
+            weekly: [0, 1, 2, 3, 4, 5, 6].map((day) => ({ day, start: '10:00', end: '20:00', off: false })),
+            overrides: [],
             createdBy: ctx.userId,
             updatedBy: ctx.userId,
           });
@@ -499,7 +562,7 @@ export async function confirmImportJob(
   await logAction({
     businessId: job.businessId,
     actorId: ctx.userId,
-    actorRole: 'super_admin',
+    actorRole: ctx.role,
     action: 'migration.imported',
     targetType: 'importJob',
     targetId: job._id,
@@ -513,9 +576,207 @@ export async function getImportJobs(
   ctx: RequestContext,
   businessId: string | Types.ObjectId
 ) {
-  if (ctx.role !== 'super_admin') {
-    throw new AppError(403, ErrorCode.FORBIDDEN, 'Only Super Admin can view import jobs');
-  }
+  assertImportAccess(ctx, businessId);
 
   return ImportJob.find({ businessId }).sort({ createdAt: -1 });
+}
+
+export async function bulkImportJson(
+  ctx: RequestContext,
+  type: 'customers' | 'services' | 'products' | 'staff',
+  rows: any[]
+) {
+  if (!ctx.businessId) {
+    throw new AppError(400, ErrorCode.TENANT_SCOPE_MISSING, 'Business context missing');
+  }
+  assertImportAccess(ctx, ctx.businessId);
+  const businessId = toObjectId(ctx.businessId);
+  const todayIst = getBusinessDate();
+
+  let importedCount = 0;
+  let skippedCount = 0;
+  const errors: { row: number; message: string }[] = [];
+
+  if (type === 'customers') {
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      try {
+        const phone = normalizePhone(String(r.phone || ''));
+        const existing = await Customer.findOne({ businessId, phone }).select('_id');
+        if (existing) {
+          skippedCount++;
+          continue;
+        }
+        await Customer.create({
+          businessId,
+          name: String(r.name || 'Customer').trim(),
+          phone,
+          email: r.email ? String(r.email).trim().toLowerCase() : undefined,
+          gender: r.gender,
+          tags: Array.isArray(r.tags) ? r.tags.map((t: string) => t.trim().toLowerCase()).filter(Boolean) : [],
+          source: 'import',
+          createdBy: toObjectId(ctx.userId),
+          updatedBy: toObjectId(ctx.userId),
+        });
+        importedCount++;
+      } catch (err: any) {
+        errors.push({ row: i + 1, message: err.message || 'Customer import failed' });
+      }
+    }
+  } else if (type === 'services') {
+    let defaultCat = await Category.findOne({ businessId });
+    if (!defaultCat) {
+      defaultCat = await Category.create({
+        businessId,
+        name: 'General',
+        gender: 'unisex',
+        order: 1,
+        active: true,
+        createdBy: toObjectId(ctx.userId),
+        updatedBy: toObjectId(ctx.userId),
+      });
+    }
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      try {
+        const catId = r.categoryId ? toObjectId(r.categoryId) : defaultCat._id;
+        await Service.create({
+          businessId,
+          categoryId: catId,
+          name: String(r.name).trim(),
+          gender: GENDERS.has(String(r.gender || '').toLowerCase()) ? String(r.gender).toLowerCase() : 'unisex',
+          basePricePaise: r.basePricePaise ?? rupeesToPaise(Number(r.priceRupees || 0)),
+          durationMin: Number(r.durationMin || 30),
+          variants: r.variants || [],
+          active: r.active !== undefined ? Boolean(r.active) : true,
+          createdBy: toObjectId(ctx.userId),
+          updatedBy: toObjectId(ctx.userId),
+        });
+        importedCount++;
+      } catch (err: any) {
+        errors.push({ row: i + 1, message: err.message || 'Service import failed' });
+      }
+    }
+  } else if (type === 'products') {
+    const branches = await Branch.find({ businessId, status: 'active' });
+    const defaultBranchId = branches[0]?._id;
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      try {
+        const purchasePricePaise = r.purchasePricePaise ?? rupeesToPaise(Number(r.purchasePriceRupees || 0));
+        const sellingPricePaise = r.sellingPricePaise ?? (r.sellingPriceRupees !== undefined ? rupeesToPaise(Number(r.sellingPriceRupees)) : purchasePricePaise);
+        const mrpPaise = r.mrpPaise ?? (r.mrpRupees !== undefined ? rupeesToPaise(Number(r.mrpRupees)) : undefined);
+        if (mrpPaise !== undefined && sellingPricePaise > mrpPaise) {
+          throw new Error('Selling price cannot exceed MRP');
+        }
+        const productType = PRODUCT_TYPES.has(String(r.type || '').toLowerCase()) ? String(r.type).toLowerCase() : 'retail';
+        const prod = await Product.create({
+          businessId,
+          name: String(r.name).trim(),
+          brand: r.brand,
+          category: r.category,
+          type: productType,
+          sku: r.sku,
+          purchaseUnit: r.purchaseUnit || 'pcs',
+          useUnit: r.useUnit || r.purchaseUnit || 'pcs',
+          unitsPerPurchase: Number(r.unitsPerPurchase || 1),
+          mrpPaise,
+          sellingPricePaise,
+          purchasePricePaise,
+          gstBps: r.gstBps,
+          active: r.active !== undefined ? Boolean(r.active) : true,
+          createdBy: toObjectId(ctx.userId),
+          updatedBy: toObjectId(ctx.userId),
+        });
+        const openingEntries = Array.isArray(r.openingStock)
+          ? r.openingStock
+          : r.openingQty && Number(r.openingQty) > 0 && (r.branchId || defaultBranchId)
+            ? [{ branchId: r.branchId || defaultBranchId, pool: r.pool, qty: Number(r.openingQty) }]
+            : [];
+        for (const entry of openingEntries) {
+          if (!entry.qty || entry.qty <= 0) continue;
+          const pool = entry.pool || (productType === 'consumable' ? 'consumable' : 'retail');
+          const brId = toObjectId(entry.branchId);
+          await StockBalance.findOneAndUpdate(
+            { businessId, branchId: brId, productId: prod._id, pool },
+            { $inc: { qty: entry.qty }, $set: { lastMovementAt: new Date() } },
+            { upsert: true }
+          );
+          await StockMovement.create({
+            businessId,
+            branchId: brId,
+            productId: prod._id,
+            pool,
+            type: 'imported',
+            qty: entry.qty,
+            costPaise: Math.round((purchasePricePaise / (prod.unitsPerPurchase || 1)) * entry.qty),
+            reason: 'Bulk import opening stock',
+            businessDate: todayIst,
+            createdBy: toObjectId(ctx.userId),
+            updatedBy: toObjectId(ctx.userId),
+          });
+        }
+        importedCount++;
+      } catch (err: any) {
+        errors.push({ row: i + 1, message: err.message || 'Product import failed' });
+      }
+    }
+  } else if (type === 'staff') {
+    const [branches, business] = await Promise.all([
+      Branch.find({ businessId, status: 'active' }),
+      Business.findById(businessId).select('staffDesignations').lean(),
+    ]);
+    const defaultBranchId = branches[0]?._id;
+    const allowed = new Set<string>(
+      (business as any)?.staffDesignations?.length ? (business as any).staffDesignations : [...STAFF_DESIGNATIONS]
+    );
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      try {
+        const phone = normalizePhone(String(r.phone || ''));
+        const brId = r.branchId ? toObjectId(r.branchId) : defaultBranchId;
+        if (!brId) throw new Error('Branch is required for staff import');
+        const designation = r.designation && allowed.has(String(r.designation)) ? String(r.designation) : 'stylist';
+        const salaryPaise = Number(r.salaryPaise || 0);
+        const staffDoc = await Staff.create({
+          businessId,
+          branchId: brId,
+          name: String(r.name).trim(),
+          phone,
+          designation,
+          joiningDate: r.joiningDate || todayIst,
+          salary: { type: salaryPaise > 0 ? 'monthly' : 'none', amountPaise: salaryPaise },
+          statutory: { pf: false, esi: false, pt: false },
+          status: 'active',
+          createdBy: toObjectId(ctx.userId),
+          updatedBy: toObjectId(ctx.userId),
+        });
+        const offSet = new Set<number>(Array.isArray(r.weekOffDays) ? r.weekOffDays : []);
+        await Roster.create({
+          businessId,
+          branchId: brId,
+          staffId: staffDoc._id,
+          weekly: [0, 1, 2, 3, 4, 5, 6].map((day) => ({ day, start: '10:00', end: '20:00', off: offSet.has(day) })),
+          overrides: [],
+          createdBy: toObjectId(ctx.userId),
+          updatedBy: toObjectId(ctx.userId),
+        });
+        importedCount++;
+      } catch (err: any) {
+        errors.push({ row: i + 1, message: err.message || 'Staff import failed' });
+      }
+    }
+  }
+
+  await logAction({
+    businessId,
+    actorId: ctx.userId,
+    actorRole: ctx.role,
+    action: 'migration.bulk_imported',
+    targetType: 'business',
+    targetId: businessId,
+    meta: { type, totalRows: rows.length, importedCount, skippedCount, errorCount: errors.length },
+  });
+
+  return { type, totalRows: rows.length, importedCount, skippedCount, errors };
 }

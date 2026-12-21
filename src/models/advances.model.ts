@@ -10,6 +10,7 @@ export interface IAdvance extends Document {
   date: string;
   recoveryPerMonthPaise: number;
   recoveredPaise: number;
+  payFromTill?: boolean;
   expenseId?: Types.ObjectId;
   status: 'open' | 'closed';
   createdAt: Date;
@@ -25,6 +26,7 @@ const advanceSchema = new Schema<IAdvance>(
     date: { type: String, required: true },
     recoveryPerMonthPaise: { type: Number, required: true },
     recoveredPaise: { type: Number, default: 0, required: true },
+    payFromTill: { type: Boolean, default: false },
     expenseId: { type: Schema.Types.ObjectId, ref: 'expenses' },
     status: { type: String, enum: ['open', 'closed'], default: 'open', required: true },
   },

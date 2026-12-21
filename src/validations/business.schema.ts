@@ -92,9 +92,10 @@ export const updateBusinessSettingsSchema = z.object({
   automationGuards: z.object({
     quietStart: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Must be HH:mm').optional(),
     quietEnd: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Must be HH:mm').optional(),
-    maxMarketingPerDay: z.number().int().nonnegative().optional(),
+    maxMarketingPerDay: z.number().int().min(0).max(1).optional(),
   }).optional(),
   ownerWhatsappPhone: z.string().min(10).optional(),
+  staffDesignations: z.array(z.string().trim().min(1)).min(1).optional(),
 });
 
 export const createBranchSchema = z.object({

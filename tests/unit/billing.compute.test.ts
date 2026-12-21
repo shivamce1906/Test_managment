@@ -48,9 +48,12 @@ describe('computeBill — GST (PRD §7, BR-01/02)', () => {
     expect(r.lines[0].gstBps).toBe(0);
   });
 
-  it('product uses its own GST rate (12%)', () => {
+  it('product uses its own GST rate (12%) inclusive of selling price (P0-2)', () => {
     const r = run({ lines: [prod(100000, { gstBps: 1200 })] });
-    expect(r.totals.cgstPaise + r.totals.sgstPaise).toBe(12000);
+    // Inclusive split: cgst = sgst = round(100000 * 600 / 11200) = 5357 -> 10714 total GST; taxable = 89286
+    expect(r.totals.cgstPaise + r.totals.sgstPaise).toBe(10714);
+    expect(r.totals.taxablePaise).toBe(89286);
+    expect(r.totals.totalPaise).toBe(100000);
   });
 
   it('product with 0% GST is not taxed at the service rate', () => {
@@ -343,9 +346,10 @@ describe('computeBill — commission (PRD §9: post-discount, pre-GST)', () => {
     expect(r.lines[0].staff![0].commissionPaise).toBeGreaterThan(0);
   });
 
-  it('product sales commission uses productBps on the post-discount value', () => {
+  it('product sales commission uses productBps on the post-discount ex-GST value', () => {
     const r = run({ lines: [prod(50000, { gstBps: 1800, staff: [{ staffId: 's', name: 's', splitBps: 10000, productBps: 500 }] })] });
-    expect(r.lines[0].staff![0].commissionPaise).toBe(2500);
+    // Inclusive 50000 @ 18% -> cgst=sgst=3814, taxable=42372; 5% of 42372 = 2119
+    expect(r.lines[0].staff![0].commissionPaise).toBe(2119);
   });
 });
 
@@ -413,5 +417,72 @@ describe('computeBill — tips, payments, dues, round-off', () => {
     for (const l of r.lines) {
       [l.taxablePaise, l.cgstPaise, l.sgstPaise, l.totalPaise, l.discountPaise].forEach((v) => expect(Number.isInteger(v)).toBe(true));
     }
+  });
+});
+
+describe('computeBill — QA fixes (inclusive pricing, prepaid liability, product membership discount, plan commission)', () => {
+  it('P0-1: services respect pricesInclusive flag without penny drift', () => {
+    const r = run({ lines: [svc(118000)], pricesInclusive: true });
+    expect(r.totals.taxablePaise).toBe(100000);
+    expect(r.totals.cgstPaise).toBe(9000);
+    expect(r.totals.sgstPaise).toBe(9000);
+    expect(r.totals.totalPaise).toBe(118000);
+  });
+
+  it('P0-4: wallet top-up, voucher, and package sales book prepaidLiabilityPaise (0 recognizedRevenuePaise), membership books revenue', () => {
+    const r = run({
+      lines: [
+        { _id: 'w', kind: 'wallet_topup', refId: 'p1', name: 'Wallet', qty: 1, unitPricePaise: 500000 },
+        { _id: 'v', kind: 'voucher', refId: 'p2', name: 'Voucher', qty: 1, unitPricePaise: 100000 },
+        { _id: 'pk', kind: 'package', refId: 'p3', name: 'Pkg', qty: 1, unitPricePaise: 200000, gstBps: 1800 },
+        { _id: 'm', kind: 'membership', refId: 'p4', name: 'Mem', qty: 1, unitPricePaise: 100000, gstBps: 1800 },
+      ],
+    });
+    expect(r.lines[0].recognizedRevenuePaise).toBe(0);
+    expect(r.lines[1].recognizedRevenuePaise).toBe(0);
+    expect(r.lines[2].recognizedRevenuePaise).toBe(0);
+    expect(r.lines[3].recognizedRevenuePaise).toBe(100000);
+    expect(r.totals.prepaidLiabilityPaise).toBe(800000);
+    expect(r.totals.recognizedRevenuePaise).toBe(100000);
+  });
+
+  it('P0-4: voucher tender is post-tax (does not shrink GST taxable base) and settles payable', () => {
+    const r = run({
+      lines: [svc(100000)],
+      redemptions: [{ kind: 'voucher', refId: 'vp1', amountPaise: 50000 }],
+      payments: [{ mode: 'cash', amountPaise: 68000 }],
+    });
+    expect(r.totals.taxablePaise).toBe(100000);
+    expect(r.totals.cgstPaise + r.totals.sgstPaise).toBe(18000);
+    expect(r.totals.voucherAppliedPaise).toBe(50000);
+    expect(r.totals.duePaise).toBe(0);
+  });
+
+  it('P0-9: membershipProductDiscountBps applies separately to retail product lines', () => {
+    const r = run({
+      lines: [svc(100000), prod(100000, { gstBps: 1800 })],
+      redemptions: [{ kind: 'membership', refId: 'm1', membershipDiscountBps: 2000, membershipProductDiscountBps: 1000 }],
+    });
+    expect(r.lines[0].discountPaise).toBe(20000);
+    expect(r.lines[1].discountPaise).toBe(10000);
+  });
+
+  it('J-7: plan sale commission pays pct or fixed on non-commission-exempt plan sales', () => {
+    const r = run({
+      lines: [
+        {
+          _id: 'm1', kind: 'membership', refId: 'p4', name: 'Mem', qty: 1, unitPricePaise: 100000,
+          planRule: { type: 'pct', value: 1000 },
+          staff: [{ staffId: 's1', name: 'S1', splitBps: 10000 }],
+        },
+        {
+          _id: 'v1', kind: 'voucher', refId: 'p2', name: 'Vouch', qty: 2, unitPricePaise: 50000,
+          planRule: { type: 'fixed', value: 2500 },
+          staff: [{ staffId: 's2', name: 'S2', splitBps: 10000 }],
+        },
+      ],
+    });
+    expect(r.lines[0].staff![0].commissionPaise).toBe(10000);
+    expect(r.lines[1].staff![0].commissionPaise).toBe(5000);
   });
 });

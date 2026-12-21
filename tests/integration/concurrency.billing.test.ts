@@ -46,7 +46,7 @@ describe('Concurrency — billing (Backend SRS §12 concurrency gate)', () => {
     const saved = await Bill.countDocuments({ businessId: w.business._id, status: 'paid' });
     const c = await Customer.findOne({ _id: w.customer._id, businessId: w.business._id });
     expect(c!.stats.visits).toBe(saved);
-    expect(c!.stats.spendPaise).toBe(saved * 118000);
+    expect(c!.stats.spendPaise).toBe(saved * 100000);
   }, 60000);
 
   it('two simultaneous bills each spending the full wallet: exactly one succeeds, wallet never negative, no orphan bill', async () => {

@@ -1,5 +1,5 @@
 import { Types } from 'mongoose';
-import { Staff, Roster, Attendance, Leave, Advance, Expense, Branch, Service, withTransaction } from '../models';
+import { Staff, Roster, Attendance, Leave, Advance, Business, User, Branch, Service, withTransaction } from '../models';
 import { AppError, ErrorCode, getBusinessDate, getIstDayOfWeek, normalizePhone, parseIstDateTime } from '../utils';
 import { RequestContext, toObjectId } from './context';
 import { logAction } from './audit.service';
@@ -19,7 +19,19 @@ import {
  * Branch logins see staff as names for the pickers (PRD: staff records "None"):
  * no salary, commission, statutory, bank, documents or contact details.
  */
-const BRANCH_STAFF_FIELDS = '_id businessId branchId name designation serviceIds status';
+const DEFAULT_DESIGNATIONS = ['stylist', 'senior_stylist', 'artist', 'beautician', 'receptionist', 'manager', 'helper', 'other'];
+
+async function assertValidDesignation(businessId: string | Types.ObjectId, designation: string): Promise<void> {
+  const business = await Business.findById(businessId).select('staffDesignations').lean();
+  const allowed = (business as any)?.staffDesignations?.length ? (business as any).staffDesignations : DEFAULT_DESIGNATIONS;
+  if (!allowed.includes(designation)) {
+    throw new AppError(400, ErrorCode.VALIDATION_ERROR, `Invalid designation "${designation}". Allowed: ${allowed.join(', ')}`, {
+      fields: { designation: 'Unsupported designation for this business' },
+    });
+  }
+}
+
+const BRANCH_STAFF_FIELDS = '_id businessId branchId name designation serviceIds status permissions';
 const staffFieldsFor = (ctx: RequestContext) => (ctx.role === 'branch' ? BRANCH_STAFF_FIELDS : '');
 const staffRefFieldsFor = (ctx: RequestContext) => (ctx.role === 'branch' ? 'name designation' : 'name phone designation');
 
@@ -50,28 +62,36 @@ export async function createStaff(
   }
   await assertRefsInBusiness(Branch, ctx.businessId, [input.branchId], 'branches');
   await assertRefsInBusiness(Service, ctx.businessId, input.serviceIds, 'services');
+  await assertValidDesignation(ctx.businessId, input.designation);
+  if (input.userId) {
+    await assertRefsInBusiness(User, ctx.businessId, [input.userId], 'users');
+  }
 
   const phone = normalizePhone(input.phone);
+  const { weekOffDays, userId: inputUserId, ...restInput } = input as any;
 
   const staff = await Staff.create({
     businessId: toObjectId(ctx.businessId),
-    ...input,
+    ...restInput,
     branchId: toObjectId(input.branchId),
     serviceIds: input.serviceIds.map(toObjectId),
+    ...(inputUserId ? { userId: toObjectId(inputUserId) } : {}),
     phone,
     createdBy: toObjectId(ctx.userId),
     updatedBy: toObjectId(ctx.userId),
   });
 
-  const defaultWeekly = [
-    { day: 0, start: '10:00', end: '20:00', off: false },
-    { day: 1, start: '10:00', end: '20:00', off: false },
-    { day: 2, start: '10:00', end: '20:00', off: false },
-    { day: 3, start: '10:00', end: '20:00', off: false },
-    { day: 4, start: '10:00', end: '20:00', off: false },
-    { day: 5, start: '10:00', end: '20:00', off: false },
-    { day: 6, start: '10:00', end: '20:00', off: false },
-  ];
+  if (inputUserId) {
+    await User.updateOne({ _id: toObjectId(inputUserId), businessId: toObjectId(ctx.businessId) }, { $set: { staffId: staff._id } });
+  }
+
+  const weekOffSet = new Set<number>(weekOffDays || []);
+  const defaultWeekly = [0, 1, 2, 3, 4, 5, 6].map((day) => ({
+    day,
+    start: '10:00',
+    end: '20:00',
+    off: weekOffSet.has(day),
+  }));
 
   await Roster.create({
     businessId: toObjectId(ctx.businessId),
@@ -117,6 +137,12 @@ export async function updateStaff(
     await assertRefsInBusiness(Branch, ctx.businessId, [input.branchId], 'branches');
   }
   await assertRefsInBusiness(Service, ctx.businessId, input.serviceIds, 'services');
+  if (input.designation) {
+    await assertValidDesignation(ctx.businessId, input.designation);
+  }
+  if ((input as any).userId) {
+    await assertRefsInBusiness(User, ctx.businessId, [(input as any).userId], 'users');
+  }
   const movedBranch = !!input.branchId && input.branchId !== staff.branchId.toString();
 
   if (input.phone) {
@@ -126,6 +152,16 @@ export async function updateStaff(
   if (input.designation) staff.designation = input.designation;
   if (input.branchId) staff.branchId = toObjectId(input.branchId);
   if (input.serviceIds) staff.serviceIds = input.serviceIds.map(toObjectId);
+  if ((input as any).permissions !== undefined) staff.permissions = { ...(staff.permissions || {}), ...(input as any).permissions };
+  if ((input as any).userId !== undefined) {
+    if (staff.userId && staff.userId.toString() !== String((input as any).userId || '')) {
+      await User.updateOne({ _id: staff.userId, businessId: staff.businessId }, { $unset: { staffId: 1 } });
+    }
+    staff.userId = (input as any).userId ? toObjectId((input as any).userId) : undefined;
+    if (staff.userId) {
+      await User.updateOne({ _id: staff.userId, businessId: staff.businessId }, { $set: { staffId: staff._id } });
+    }
+  }
   if (input.salary) staff.salary = input.salary;
   if (input.commission) staff.commission = input.commission as any;
   if (input.statutory) staff.statutory = input.statutory;
@@ -215,9 +251,31 @@ export async function getBilledByStaff(
     businessId: toObjectId(ctx.businessId),
     branchId: toObjectId(branchId),
     status: 'active',
-    designation: 'receptionist',
+    $or: [
+      { 'permissions.canBill': true },
+      { 'permissions.canBill': { $ne: false }, designation: { $in: ['receptionist', 'manager'] } },
+      { 'permissions.canBill': { $ne: false }, userId: { $exists: true, $ne: null } },
+    ],
   })
-    .select(ctx.role === 'branch' ? '_id name designation' : '_id name designation phone')
+    .select(ctx.role === 'branch' ? '_id name designation permissions' : '_id name designation phone permissions')
+    .sort({ name: 1 });
+}
+
+export async function getSoldByStaff(
+  ctx: RequestContext,
+  branchId: string | Types.ObjectId
+) {
+  if (!ctx.businessId) {
+    throw new AppError(400, ErrorCode.TENANT_SCOPE_MISSING, 'Business context missing');
+  }
+
+  return Staff.find({
+    businessId: toObjectId(ctx.businessId),
+    branchId: toObjectId(branchId),
+    status: 'active',
+    'permissions.canSell': { $ne: false },
+  })
+    .select(ctx.role === 'branch' ? '_id name designation permissions' : '_id name designation phone permissions')
     .sort({ name: 1 });
 }
 
@@ -597,29 +655,7 @@ export async function createAdvance(
   }
 
   return withTransaction(async (session) => {
-    let expenseId: Types.ObjectId | undefined;
-
-    if (input.payFromTill) {
-      const expense = await Expense.create(
-        [
-          {
-            businessId,
-            branchId: staff.branchId,
-            businessDate: input.date,
-            category: 'salary_advance',
-            amountPaise: input.amountPaise,
-            mode: 'cash',
-            paidFrom: 'till',
-            note: `Salary advance for ${staff.name}`,
-            createdBy: userId,
-            updatedBy: userId,
-          },
-        ],
-        { session }
-      );
-      expenseId = expense[0]._id;
-    }
-
+    // P0-6: Salary advance is a receivable, NOT an expense (till payout is tracked via payFromTill in day-end)
     const advance = await Advance.create(
       [
         {
@@ -630,7 +666,7 @@ export async function createAdvance(
           date: input.date,
           recoveryPerMonthPaise: input.recoveryPerMonthPaise,
           recoveredPaise: 0,
-          expenseId,
+          payFromTill: Boolean(input.payFromTill),
           status: 'open',
           createdBy: userId,
           updatedBy: userId,

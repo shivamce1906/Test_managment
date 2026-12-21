@@ -53,7 +53,7 @@ export const env = {
   /** IB `should_disable` on template sends: true switches off the customer's IB chatbots. */
   IB_DISABLE_CHATBOTS_ON_TEMPLATE: process.env.IB_DISABLE_CHATBOTS_ON_TEMPLATE === 'true',
   /** How often the chat list is polled for incoming messages and ticks (ms); 0 turns polling off. */
-  IB_CHAT_POLL_MS: Number(process.env.IB_CHAT_POLL_MS ?? 15000),
+  IB_CHAT_POLL_MS: Number(process.env.IB_CHAT_POLL_MS ?? 5000),
   WEBHOOK_BASE_URL: process.env.WEBHOOK_BASE_URL || 'http://localhost:4000/api/v1/webhooks',
   LOG_LEVEL: process.env.LOG_LEVEL || 'info',
   SENTRY_DSN: process.env.SENTRY_DSN || '',

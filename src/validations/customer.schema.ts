@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import { objectIdSchema, addressSchema, isoDateSchema } from './common.schema';
 
+const normalizeTags = (tags: string[]) => [...new Set(tags.map((t) => t.trim().toLowerCase()).filter(Boolean))];
+
 export const createCustomerSchema = z.object({
   name: z.string().trim().min(1, 'Name is required'),
   phone: z.string().min(10, 'Valid 10-digit phone is required'),
@@ -12,7 +14,7 @@ export const createCustomerSchema = z.object({
   address: addressSchema.optional(),
   source: z.enum(['walk_in', 'phone', 'whatsapp', 'referral']).default('walk_in'),
   referredBy: objectIdSchema.optional(),
-  tags: z.array(z.string().trim().min(1)).default([]),
+  tags: z.array(z.string().trim().min(1)).transform(normalizeTags).default([]),
   waOptIn: z.boolean().default(true),
   doNotMessage: z.boolean().default(false),
   notes: z.string().optional(),
@@ -20,7 +22,12 @@ export const createCustomerSchema = z.object({
 
 // No defaults on update: only the fields sent are changed
 export const updateCustomerSchema = createCustomerSchema
-  .extend({ source: createCustomerSchema.shape.source.removeDefault(), tags: z.array(z.string().trim().min(1)), waOptIn: z.boolean(), doNotMessage: z.boolean() })
+  .extend({
+    source: createCustomerSchema.shape.source.removeDefault(),
+    tags: z.array(z.string().trim().min(1)).transform(normalizeTags),
+    waOptIn: z.boolean(),
+    doNotMessage: z.boolean(),
+  })
   .partial();
 
 export const customerServiceNoteSchema = z.object({
@@ -39,8 +46,8 @@ export const mergeCustomerSchema = z.object({
 
 export const listCustomersQuerySchema = z.object({
   q: z.string().trim().max(100).optional(),
-  tags: z.union([z.string(), z.array(z.string())]).transform((v) => (Array.isArray(v) ? v : v.split(',')).map((t) => t.trim()).filter(Boolean)).optional(),
-  segment: z.enum(['new', 'regular', 'lapsed']).optional(),
+  tags: z.union([z.string(), z.array(z.string())]).transform((v) => (Array.isArray(v) ? v : v.split(',')).map((t) => t.trim().toLowerCase()).filter(Boolean)).optional(),
+  segment: z.enum(['new', 'regular', 'lapsed', 'inactive_30', 'inactive_60', 'inactive_90']).optional(),
   lastVisitFrom: isoDateSchema.optional(),
   lastVisitTo: isoDateSchema.optional(),
   page: z.coerce.number().int().min(1).default(1),

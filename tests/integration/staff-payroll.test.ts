@@ -180,11 +180,13 @@ describe('Leaves and advances', () => {
     expect(res.body).toMatchObject({ status: 'open', recoveredPaise: 0 });
   });
 
-  it('advance paid from the till creates a till expense', async () => {
+  it('advance paid from the till records payFromTill without duplicating as Expense', async () => {
     const res = await as(w.tokens.owner).post(`/staff/branches/${w.branchA._id}/advances`, {
       staffId: w.stylist1._id.toString(), amountPaise: 500000, date: dayOffset(0), recoveryPerMonthPaise: 250000, payFromTill: true,
     });
-    expect(res.body.expenseId).toBeTruthy();
+    expect(res.status).toBe(201);
+    expect(res.body.payFromTill).toBe(true);
+    expect(res.body.expenseId).toBeUndefined();
   });
 });
 
@@ -281,6 +283,8 @@ describe('Payroll (PRD §9)', () => {
   it('PF uses the business wage ceiling (12% of ₹15,000 = ₹1,800)', async () => {
     await Business.updateOne({ _id: w.business._id }, { $set: { 'payroll.pf.enabled': true, 'payroll.pf.employeePct': 12, 'payroll.pf.wageCeilingPaise': 1500000 } });
     await Staff.updateOne({ _id: w.stylist1._id, businessId: w.business._id }, { $set: { 'statutory.pf': true } });
+    const days = getDaysInMonth(MONTH());
+    await markMonth(w, w.stylist1._id, Array.from({ length: days }, () => 'present'));
     const r = await run(w);
     expect(lineOf(r.body, w.stylist1._id).pfPaise).toBe(180000);
   });

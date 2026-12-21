@@ -198,6 +198,7 @@ describe('Owner setup (Phase 1)', () => {
       const date = '2026-12-02';
       await as(w.tokens.owner).patch(`/staff/${staff._id}/roster`, { weekly: [], overrides: [{ date, off: true }] });
       await as(w.tokens.owner).post(`/staff/branches/${w.branchA._id}/attendance?date=${date}`, {
+        reason: 'Off day shift',
         entries: [{ staffId: staff._id.toString(), status: 'present', inAt: '2026-12-02T05:30:00.000Z', outAt: '2026-12-02T07:30:00.000Z' }],
       });
       const list = await as(w.tokens.owner).get(`/staff/branches/${w.branchA._id}/attendance?date=${date}`);

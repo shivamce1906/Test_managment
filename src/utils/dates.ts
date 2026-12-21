@@ -97,3 +97,30 @@ export function addDays(businessDate: string, days: number): string {
   d.setUTCDate(d.getUTCDate() + days);
   return d.toISOString().slice(0, 10);
 }
+
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+
+/**
+ * Formats a 'YYYY-MM-DD' string or Date into a customer-facing date like '13 Dec 2026' (IST).
+ */
+export function formatDisplayDate(input: string | Date): string {
+  const dateStr = typeof input === 'string' ? input.slice(0, 10) : getBusinessDate(input);
+  const parts = dateStr.split('-').map(Number);
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return String(input);
+  const [year, month, day] = parts;
+  const mon = SHORT_MONTHS[month - 1];
+  if (!mon) return String(input);
+  return `${day} ${mon} ${year}`;
+}
+
+/**
+ * Formats a UTC Date into a customer-facing 12-hour IST time like '6:45 PM'.
+ */
+export function formatDisplayTime12h(date: Date): string {
+  const istDate = new Date(date.getTime() + IST_OFFSET_MS);
+  const h24 = istDate.getUTCHours();
+  const minutes = String(istDate.getUTCMinutes()).padStart(2, '0');
+  const period = h24 >= 12 ? 'PM' : 'AM';
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${h12}:${minutes} ${period}`;
+}

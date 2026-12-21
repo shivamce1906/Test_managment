@@ -45,5 +45,6 @@ staffRouter.patch('/leaves/:id/status', requireRole('owner', 'manager'), validat
 staffRouter.get('/branches/:branchId/advances', requireBranchAccess, requireRole('owner', 'manager'), StaffController.getAdvances);
 staffRouter.post('/branches/:branchId/advances', requireBranchAccess, requireRole('owner', 'manager'), validate({ body: createAdvanceSchema }), StaffController.createAdvance);
 
-// 6. Active Receptionists for Billed-By
+// 6. Active Staff for Billed-By and Sold-By (permission/capability filtered)
 staffRouter.get('/branches/:branchId/billed-by', requireBranchAccess, StaffController.getBilledBy);
+staffRouter.get('/branches/:branchId/sold-by', requireBranchAccess, StaffController.getSoldBy);

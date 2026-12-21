@@ -8,6 +8,7 @@ import {
   createPayrollRunSchema,
   adjustPayrollLineSchema,
   markPayrollPaidSchema,
+  unmarkPayrollPaidSchema,
   payrollRunsQuerySchema,
   payslipParamsSchema,
   idParamSchema,
@@ -26,6 +27,7 @@ payrollRouter.patch('/payroll-runs/:id/adjust-line', validate({ params: idParamS
 payrollRouter.post('/payroll-runs/:id/review', validate({ params: idParamSchema }), PayrollController.reviewRun);
 payrollRouter.post('/payroll-runs/:id/lock', requirePermission('managePayroll'), validate({ params: idParamSchema }), PayrollController.lockRun);
 payrollRouter.post('/payroll-runs/:id/mark-paid', requirePermission('managePayroll'), validate({ params: idParamSchema, body: markPayrollPaidSchema }), PayrollController.markPaid);
+payrollRouter.post('/payroll-runs/:id/unmark-paid', requirePermission('managePayroll'), validate({ params: idParamSchema, body: unmarkPayrollPaidSchema }), PayrollController.unmarkPaid);
 
 // 3. Payslips
 payrollRouter.post('/payroll-runs/:id/payslips', validate({ params: idParamSchema }), PayrollController.generatePayslips);

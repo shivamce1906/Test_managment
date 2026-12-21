@@ -5,6 +5,7 @@ import {
   getStockMovements,
   adjustStock,
   createPurchaseOrder,
+  getReorderPrefillPOs,
   approvePurchaseOrder,
   rejectPurchaseOrder,
   receivePurchaseOrder,
@@ -114,6 +115,15 @@ export class InventoryController {
     try {
       const result = await createPurchaseOrder(req.ctx, req.body);
       res.status(201).json(result);
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  public getReorderPrefill = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const result = await getReorderPrefillPOs(req.ctx, req.params.branchId);
+      res.json(result);
     } catch (err) {
       next(err);
     }

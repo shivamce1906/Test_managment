@@ -24,7 +24,18 @@ export function getQueue(queueName: string, opts?: Partial<QueueOptions>): Queue
   return queueCache.get(queueName)!;
 }
 
-export const whatsappSendQueue = () => getQueue('whatsapp-send');
+export const whatsappSendQueue = () =>
+  getQueue('whatsapp-send', {
+    defaultJobOptions: {
+      removeOnComplete: 1000,
+      removeOnFail: 5000,
+      attempts: 5,
+      backoff: {
+        type: 'exponential',
+        delay: 3000,
+      },
+    },
+  });
 export const whatsappWebhookQueue = () => getQueue('whatsapp-webhook');
 export const automationScanQueue = () => getQueue('automation-scan');
 export const dayEndReportQueue = () => getQueue('day-end-report');

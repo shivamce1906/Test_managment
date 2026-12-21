@@ -5,6 +5,7 @@ import {
   getStaffList,
   getStaffById,
   getBilledByStaff,
+  getSoldByStaff,
   getRoster,
   updateRoster,
   getAttendance,
@@ -141,6 +142,15 @@ export class StaffController {
   public static async getBilledBy(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const result = await getBilledByStaff(req.ctx, req.params.branchId);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async getSoldBy(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const result = await getSoldByStaff(req.ctx, req.params.branchId);
       res.json(result);
     } catch (err) {
       next(err);

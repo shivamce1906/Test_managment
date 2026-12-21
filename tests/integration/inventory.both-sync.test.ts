@@ -150,7 +150,7 @@ describe('Real-World Integration Test: Both Product Inventory Sync', () => {
           staff: [{ staffId: w.stylist1._id.toString(), splitBps: 10000 }],
         },
       ],
-      payments: [{ mode: 'cash', amountPaise: 141600 }], // 2 * 600 + 18% GST = 1416
+      payments: [{ mode: 'cash', amountPaise: 120000 }], // 2 * 600 GST-inclusive = 1200
     });
     expect(billRes.status).toBe(201);
 

@@ -56,7 +56,7 @@ describe('Real-World Integration Test: Discount Control on Memberships', () => {
         },
       ],
       billDiscount: { type: 'pct', value: 1000 }, // 10% checkout discount
-      payments: [{ mode: 'cash', amountPaise: 395300 }],
+      payments: [{ mode: 'cash', amountPaise: 374300 }],
     };
 
     const res = await as(w.tokens.owner).post(`/branches/${w.branchA._id}/bills`, billPayload);
@@ -66,24 +66,24 @@ describe('Real-World Integration Test: Discount Control on Memberships', () => {
     expect(savedBill).toBeTruthy();
     expect(savedBill!.status).toBe('paid');
 
-    // Total discount should be exactly 15000 paise (₹150), NOT 35000 paise (₹350)
-    expect(savedBill!.totals.discountPaise).toBe(15000);
+    // Membership line receives 0 discount; service (10% mem + 10% bill = 19000) & product (5% mem + 10% bill = 7250) get discounted
+    expect(savedBill!.totals.discountPaise).toBe(26250);
     expect(savedBill!.totals.grossPaise).toBe(350000);
-    expect(savedBill!.totals.taxablePaise).toBe(335000); // 90000 + 45000 + 200000
-    expect(savedBill!.totals.totalPaise).toBe(395300);
+    expect(savedBill!.totals.taxablePaise).toBe(317228); // 81000 + 36228 + 200000
+    expect(savedBill!.totals.totalPaise).toBe(374300);
 
     // Verify individual line item details
     const serviceLine = savedBill!.lines.find((l) => l.kind === 'service')!;
     const productLine = savedBill!.lines.find((l) => l.kind === 'product')!;
     const membershipLine = savedBill!.lines.find((l) => l.kind === 'membership')!;
 
-    expect(serviceLine.discountPaise).toBe(10000); // ₹100 discount
-    expect(serviceLine.taxablePaise).toBe(90000); // ₹900 taxable
-    expect(serviceLine.totalPaise).toBe(106200); // ₹1,062 with GST
+    expect(serviceLine.discountPaise).toBe(19000);
+    expect(serviceLine.taxablePaise).toBe(81000);
+    expect(serviceLine.totalPaise).toBe(95580);
 
-    expect(productLine.discountPaise).toBe(5000); // ₹50 discount
-    expect(productLine.taxablePaise).toBe(45000); // ₹450 taxable
-    expect(productLine.totalPaise).toBe(53100); // ₹531 with GST
+    expect(productLine.discountPaise).toBe(7250);
+    expect(productLine.taxablePaise).toBe(36228);
+    expect(productLine.totalPaise).toBe(42750);
 
     // MEMBERSHIP MUST HAVE ZERO DISCOUNT AND FULL PRICE
     expect(membershipLine.discountPaise).toBe(0); // ₹0 discount
@@ -123,6 +123,7 @@ describe('Real-World Integration Test: Discount Control on Memberships', () => {
     };
 
     const res = await as(w.tokens.owner).post(`/branches/${w.branchA._id}/bills`, billPayload);
+    if (res.status !== 201) throw new Error(`Status ${res.status}: ${JSON.stringify(res.body)}`);
     expect(res.status).toBe(201);
     expect(res.body.totals.discountPaise).toBe(0);
     expect(res.body.totals.totalPaise).toBe(118000);

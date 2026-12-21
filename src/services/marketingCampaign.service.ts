@@ -2,6 +2,7 @@ import { Types } from 'mongoose';
 import { Campaign, ICampaign, WaNumber, WaTemplate, MarketingOffer, MarketingSegment, Customer } from '../models';
 import { RequestContext, toObjectId } from './context';
 import { AppError, ErrorCode, logger } from '../utils';
+import { getTemplateCostPaise } from '../integrations';
 import { logAction } from './audit.service';
 import { segmentationService } from './segmentation.service';
 import { campaignSendQueue } from '../workers/queues';
@@ -130,24 +131,39 @@ export class MarketingCampaignService {
       after: campaign.toObject(),
     });
 
-    return campaign;
+    const unitCostPaise = getTemplateCostPaise(template.category);
+    const campaignObj: any = campaign.toObject();
+    campaignObj.estimatedUnitCostPaise = unitCostPaise;
+    campaignObj.estimatedTotalCostPaise = totalAudience * unitCostPaise;
+    return campaignObj;
   }
 
-  async getCampaigns(ctx: RequestContext): Promise<ICampaign[]> {
+  async getCampaigns(ctx: RequestContext): Promise<any[]> {
     if (!ctx.businessId) {
       throw new AppError(400, ErrorCode.TENANT_SCOPE_MISSING, 'Business context missing');
     }
     const businessId = toObjectId(ctx.businessId);
 
-    return Campaign.find({ businessId })
+    const campaigns = await Campaign.find({ businessId })
       .populate('templateId', 'name body category')
       .populate('numberId', 'displayName phone')
       .populate('offerId', 'code title discountType discountValue')
       .populate('audience.segmentId', 'name')
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .lean();
+
+    return campaigns.map((c: any) => {
+      const unitCostPaise = getTemplateCostPaise(c.templateId?.category);
+      const total = c.stats?.total || 0;
+      return {
+        ...c,
+        estimatedUnitCostPaise: unitCostPaise,
+        estimatedTotalCostPaise: total * unitCostPaise,
+      };
+    });
   }
 
-  async getCampaignById(ctx: RequestContext, campaignId: string): Promise<ICampaign> {
+  async getCampaignById(ctx: RequestContext, campaignId: string): Promise<any> {
     if (!ctx.businessId) {
       throw new AppError(400, ErrorCode.TENANT_SCOPE_MISSING, 'Business context missing');
     }
@@ -157,13 +173,20 @@ export class MarketingCampaignService {
       .populate('templateId', 'name body category variables')
       .populate('numberId', 'displayName phone')
       .populate('offerId', 'code title discountType discountValue validTill')
-      .populate('audience.segmentId', 'name criteria');
+      .populate('audience.segmentId', 'name criteria')
+      .lean();
 
     if (!campaign) {
       throw new AppError(404, ErrorCode.NOT_FOUND, 'Campaign not found');
     }
 
-    return campaign;
+    const unitCostPaise = getTemplateCostPaise((campaign as any).templateId?.category);
+    const total = (campaign as any).stats?.total || 0;
+    return {
+      ...campaign,
+      estimatedUnitCostPaise: unitCostPaise,
+      estimatedTotalCostPaise: total * unitCostPaise,
+    };
   }
 
   async updateCampaign(ctx: RequestContext, campaignId: string, input: any): Promise<ICampaign> {

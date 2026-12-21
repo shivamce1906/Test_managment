@@ -19,13 +19,14 @@ import {
   AutomationSend,
   withTransaction,
 } from '../models';
-import { AppError, ErrorCode, normalizePhone, encrypt, decrypt, logger, getBusinessDate, formatIstTime } from '../utils';
+import { AppError, ErrorCode, normalizePhone, encrypt, decrypt, logger, getBusinessDate, formatDisplayDate, formatDisplayTime12h } from '../utils';
 import { RequestContext, toObjectId } from './context';
 import { logAction } from './audit.service';
 import {
   instantBroadcastAdapter,
   sendInstantBroadcastMessage,
   fetchInstantBroadcastTemplates,
+  getTemplateCostPaise,
   instantBroadcastSocket,
   getRedisClient,
 } from '../integrations';
@@ -296,7 +297,11 @@ export async function getWaTemplates(
   const query: any = { businessId: ctx.businessId };
   if (numberId) query.numberId = numberId;
 
-  return WaTemplate.find(query).sort({ name: 1 });
+  const templates = await WaTemplate.find(query).sort({ name: 1 }).lean();
+  return templates.map((t) => ({
+    ...t,
+    estimatedCostPaise: getTemplateCostPaise(t.category),
+  }));
 }
 
 // ----------------------------------------------------
@@ -714,24 +719,58 @@ export async function defaultChatBranchId(businessId: Types.ObjectId | string, w
 }
 
 const STATUS_RANK: Record<string, number> = { queued: 0, sent: 1, delivered: 2, read: 3 };
+const ALLOWED_PREV_BY_STATUS: Record<string, string[]> = {
+  sent: ['queued'],
+  delivered: ['queued', 'sent'],
+  read: ['queued', 'sent', 'delivered'],
+  failed: ['queued', 'sent', 'delivered', 'read'],
+};
 
 /**
- * Moves one outbound message's tick forward (sent → delivered → read; failed always applies) and
- * tells its branch. Providers resend old states, so a tick never goes back. False = no such message.
+ * Moves one outbound message's tick forward (sent → delivered → read; failed always applies),
+ * updates campaign delivered/read counters atomically, and tells its branch.
  */
 export async function applyMessageStatus(businessId: Types.ObjectId | string, providerMessageId: string, status: string) {
-  const message = await WaMessage.findOne({ businessId, providerMessageId });
-  if (!message) return false;
-  const forward = status === 'failed' || (STATUS_RANK[status] ?? -1) > (STATUS_RANK[message.status] ?? 0);
-  if (!forward || message.status === status) return true;
+  const allowedPrev = ALLOWED_PREV_BY_STATUS[status];
+  if (!allowedPrev) return false;
 
-  message.status = status as any;
-  await message.save();
-  const conv = await WaConversation.findOne({ _id: message.conversationId, businessId }).select('branchId');
+  // Find first to know previous status for accurate campaign counter increments
+  const existing = await WaMessage.findOne({ businessId, providerMessageId }).select('status origin originId conversationId');
+  if (!existing) return false;
+
+  const forward = status === 'failed' || (STATUS_RANK[status] ?? -1) > (STATUS_RANK[existing.status] ?? 0);
+  if (!forward || existing.status === status) return true;
+
+  const prevStatus = existing.status;
+  const updated = await WaMessage.findOneAndUpdate(
+    { _id: existing._id, businessId, status: { $in: allowedPrev } },
+    { $set: { status: status as any } },
+    { new: true }
+  );
+  if (!updated) return true;
+
+  if (updated.origin === 'campaign' && updated.originId) {
+    const inc: Record<string, number> = {};
+    if (status === 'delivered') {
+      inc['stats.delivered'] = 1;
+    } else if (status === 'read') {
+      inc['stats.read'] = 1;
+      if (prevStatus !== 'delivered') {
+        inc['stats.delivered'] = 1;
+      }
+    }
+    if (Object.keys(inc).length > 0) {
+      await Campaign.updateOne({ _id: updated.originId, businessId }, { $inc: inc }).catch((err) =>
+        logger.warn({ err, messageId: updated._id }, 'Could not update campaign delivery/read counters')
+      );
+    }
+  }
+
+  const conv = await WaConversation.findOne({ _id: updated.conversationId, businessId }).select('branchId');
   if (conv) {
     emitToBranch(businessId.toString(), conv.branchId.toString(), 'wa:message_status', {
-      conversationId: message.conversationId,
-      messageId: message._id,
+      conversationId: updated.conversationId,
+      messageId: updated._id,
       providerMessageId,
       status,
     });
@@ -887,6 +926,11 @@ export async function processInboundWebhook(
       conversationId: conv._id,
       message: msg,
     });
+    emitToBranch(waNum.businessId.toString(), conv.branchId.toString(), 'wa:conversation_update', {
+      conversationId: conv._id,
+      lastMessageAt: conv.lastMessageAt,
+      numberId: conv.numberId,
+    });
 
     // Check for 1-5 feedback reply
     if (payload.text) {
@@ -952,11 +996,11 @@ export async function processInboundWebhook(
             const business = await Business.findById(waNum.businessId).select('automationGuards').lean();
             const guards: any = business?.automationGuards || {};
             const todayStr = getBusinessDate();
-            const maxPerDay = Number.isInteger(guards.maxMarketingPerDay) ? guards.maxMarketingPerDay : 1;
-            const marketingToday = conv.customerId
-              ? await AutomationSend.countDocuments({ businessId: waNum.businessId, _id: { $regex: `^mktcap:${conv.customerId}:${todayStr}:` } })
-              : 0;
-            const underCap = maxPerDay > 0 && marketingToday < maxPerDay;
+            const rawMaxPerDay = Number.isInteger(guards.maxMarketingPerDay) ? guards.maxMarketingPerDay : 1;
+            const maxPerDay = Math.min(1, Math.max(0, rawMaxPerDay));
+            const capKey = conv.customerId ? `mktcap:${waNum.businessId}:${conv.customerId}:${todayStr}` : null;
+            const alreadyCapped = capKey ? Boolean(await AutomationSend.findById(capKey)) : false;
+            const underCap = maxPerDay > 0 && !alreadyCapped;
             if (branch?.googleReviewUrl && reviewAuto && underCap) {
               const dedupeKey = `review_push:${feedback._id}`;
               const already = await AutomationSend.findById(dedupeKey);
@@ -965,7 +1009,27 @@ export async function processInboundWebhook(
                   ? await WaTemplate.findOne({ _id: reviewAuto.templateId, businessId: waNum.businessId, status: 'approved' })
                   : await WaTemplate.findOne({ businessId: waNum.businessId, name: 'review_push', status: 'approved' });
                 const custDoc = await Customer.findOne({ _id: conv.customerId, businessId: waNum.businessId });
+                const reviewMsgId = new Types.ObjectId();
+
+                if (capKey) {
+                  try {
+                    await AutomationSend.create({
+                      _id: capKey,
+                      businessId: waNum.businessId,
+                      messageId: reviewMsgId,
+                      at: new Date(),
+                    });
+                  } catch (err: any) {
+                    if (err?.code === 11000) {
+                      // Daily marketing cap already claimed concurrently
+                      return;
+                    }
+                    throw err;
+                  }
+                }
+
                 const reviewMsg = await WaMessage.create({
+                  _id: reviewMsgId,
                   businessId: waNum.businessId,
                   conversationId: conv._id,
                   direction: 'out',
@@ -984,14 +1048,6 @@ export async function processInboundWebhook(
                   messageId: reviewMsg._id,
                   at: new Date(),
                 });
-                if (conv.customerId) {
-                  await AutomationSend.create({
-                    _id: `mktcap:${conv.customerId}:${todayStr}:${reviewMsg._id}`,
-                    businessId: waNum.businessId,
-                    messageId: reviewMsg._id,
-                    at: new Date(),
-                  });
-                }
 
                 // In quiet hours (IST) the message waits until they end
                 const delay = msUntilQuietEnds(guards.quietStart || '21:00', guards.quietEnd || '09:00');
@@ -1132,6 +1188,22 @@ const ALL_AUTOMATION_KEYS = [
   'package_last_session',
 ] as const;
 
+const MARKETING_AUTOMATION_KEYS = new Set<string>([
+  'birthday',
+  'anniversary',
+  'rebooking',
+  'winback',
+  'review_push',
+]);
+
+const DEFAULT_FALLBACK_TEMPLATES: Record<string, string> = {
+  booking_confirmation: 'booking_confirmation',
+  birthday: 'birthday_offer',
+  rebooking: 'rebooking_nudge',
+  feedback: 'post_service_feedback',
+  review_push: 'review_push',
+};
+
 export async function getAutomations(ctx: RequestContext) {
   if (!ctx.businessId) {
     throw new AppError(400, ErrorCode.TENANT_SCOPE_MISSING, 'Business context missing');
@@ -1152,7 +1224,7 @@ export async function getAutomations(ctx: RequestContext) {
     ).catch(() => {});
   }
 
-  return Automation.find({ businessId: ctx.businessId }).populate('templateId', 'name body');
+  return Automation.find({ businessId: ctx.businessId }).populate('templateId', 'name body category status');
 }
 
 export async function updateAutomation(
@@ -1166,6 +1238,51 @@ export async function updateAutomation(
 
   if (!(ALL_AUTOMATION_KEYS as readonly string[]).includes(key)) {
     throw new AppError(400, ErrorCode.BAD_REQUEST, `Invalid automation key: ${key}`);
+  }
+
+  const existingAuto = await Automation.findOne({ businessId: ctx.businessId, key });
+
+  if (input.templateId) {
+    const tpl = await WaTemplate.findOne({ _id: input.templateId, businessId: ctx.businessId });
+    if (!tpl) {
+      throw new AppError(404, ErrorCode.RESOURCE_NOT_FOUND, 'WhatsApp template not found for this business');
+    }
+    if (tpl.status !== 'approved') {
+      throw new AppError(422, ErrorCode.TEMPLATE_NOT_APPROVED, `Template "${tpl.name}" is ${tpl.status}, not approved`);
+    }
+    if (MARKETING_AUTOMATION_KEYS.has(key) && tpl.category !== 'marketing') {
+      throw new AppError(
+        422,
+        ErrorCode.VALIDATION_ERROR,
+        `Marketing automation "${key}" requires a marketing-category template, not "${tpl.category}".`
+      );
+    }
+  }
+
+  if (input.enabled) {
+    const effectiveTemplateId = input.templateId !== undefined ? input.templateId : existingAuto?.templateId?.toString();
+    let hasApprovedTemplate = false;
+    if (effectiveTemplateId) {
+      const tpl = await WaTemplate.findOne({ _id: effectiveTemplateId, businessId: ctx.businessId, status: 'approved' });
+      if (tpl && (!MARKETING_AUTOMATION_KEYS.has(key) || tpl.category === 'marketing')) {
+        hasApprovedTemplate = true;
+      }
+    } else if (DEFAULT_FALLBACK_TEMPLATES[key]) {
+      const fallback = await WaTemplate.findOne({
+        businessId: ctx.businessId,
+        name: DEFAULT_FALLBACK_TEMPLATES[key],
+        status: 'approved',
+      });
+      if (fallback) hasApprovedTemplate = true;
+    }
+
+    if (!hasApprovedTemplate) {
+      throw new AppError(
+        422,
+        ErrorCode.VALIDATION_ERROR,
+        'Assign an approved WhatsApp template before enabling this automation.'
+      );
+    }
   }
 
   const updateSet: Record<string, any> = {
@@ -1186,7 +1303,7 @@ export async function updateAutomation(
       $setOnInsert: { businessId: ctx.businessId, key },
     },
     { upsert: true, new: true }
-  ).populate('templateId', 'name body');
+  ).populate('templateId', 'name body category status');
 
   await logAction({
     businessId: ctx.businessId,
@@ -1278,7 +1395,7 @@ export async function sendBookingConfirmationMessage(
     Branch.findOne({ _id: appt.branchId, businessId: appt.businessId }),
     Business.findById(appt.businessId),
   ]);
-  const salonName = branch?.name || business?.name || 'our salon';
+  const salonName = business?.name || branch?.name || 'our salon';
 
   let conversation = await WaConversation.findOne({
     businessId: appt.businessId,
@@ -1302,8 +1419,8 @@ export async function sendBookingConfirmationMessage(
     ? await WaTemplate.findOne({ _id: auto.templateId, businessId: appt.businessId, status: 'approved' })
     : await WaTemplate.findOne({ businessId: appt.businessId, name: 'booking_confirmation', status: 'approved' });
 
-  const dateStr = appt.businessDate || getBusinessDate(appt.start);
-  const timeStr = formatIstTime(appt.start);
+  const dateStr = formatDisplayDate(appt.businessDate || appt.start);
+  const timeStr = formatDisplayTime12h(appt.start);
   const confirmText = `Hi ${customer.name}, your appointment at ${salonName} is confirmed for ${dateStr} at ${timeStr}.`;
 
   const msg = await WaMessage.create({
@@ -1329,7 +1446,7 @@ export async function sendBookingConfirmationMessage(
   await whatsappSendQueue().add(
     'send',
     { messageId: msg._id.toString() },
-    { jobId: msg._id.toString() }
+    { jobId: msg._id.toString(), priority: 1 }
   );
 }
 
@@ -1357,7 +1474,7 @@ export async function sendAppointmentFeedbackMessage(
 
   const branch = await Branch.findOne({ _id: appt.branchId, businessId: appt.businessId });
   const business = await Business.findById(appt.businessId);
-  const salonName = branch?.name || business?.name || 'our salon';
+  const salonName = business?.name || branch?.name || 'our salon';
 
   let conversation = await WaConversation.findOne({
     businessId: appt.businessId,
@@ -1413,4 +1530,84 @@ export async function sendAppointmentFeedbackMessage(
     { messageId: msg._id.toString() },
     { jobId: msg._id.toString() }
   );
+}
+
+/**
+ * Sends gift voucher code(s) via WhatsApp to the buyer when a voucher is sold on a paid bill.
+ */
+export async function sendGiftVoucherMessage(
+  billId: string | Types.ObjectId
+): Promise<void> {
+  const { Bill, CustomerPlan } = await import('../models');
+  const bill = await Bill.findById(billId).setOptions({ skipTenantScope: true });
+  if (!bill || !['paid', 'partly_paid'].includes(bill.status)) return;
+
+  const vouchers = await CustomerPlan.find({
+    businessId: bill.businessId,
+    soldBillId: bill._id,
+    'planSnap.type': 'voucher',
+    voucherCode: { $exists: true },
+  });
+  if (vouchers.length === 0) return;
+
+  const customer = await Customer.findOne({ _id: bill.customerId, businessId: bill.businessId });
+  if (!customer || !customer.phone || customer.doNotMessage || customer.waOptIn === false) return;
+
+  const waNumber = await WaNumber.findOne({ businessId: bill.businessId, status: 'active' });
+  if (!waNumber) return;
+
+  const [branch, business] = await Promise.all([
+    Branch.findOne({ _id: bill.branchId, businessId: bill.businessId }),
+    Business.findById(bill.businessId),
+  ]);
+  const salonName = business?.name || branch?.name || 'our salon';
+
+  let conversation = await WaConversation.findOne({
+    businessId: bill.businessId,
+    numberId: waNumber._id,
+    phone: customer.phone,
+  });
+  if (!conversation) {
+    conversation = await WaConversation.create({
+      businessId: bill.businessId,
+      numberId: waNumber._id,
+      branchId: bill.branchId,
+      phone: customer.phone,
+      customerId: customer._id,
+      lastMessageAt: new Date(),
+      unread: 0,
+    });
+  }
+
+  for (const v of vouchers) {
+    const dedupeId = `gift_voucher:${v._id}`;
+    if (await AutomationSend.findById(dedupeId)) continue;
+    const valRs = ((v.planSnap?.voucher?.valuePaise || 0) / 100).toFixed(2);
+    const validTillDisplay = formatDisplayDate(v.validTill);
+    const text = `Hi ${customer.name}, your gift voucher from ${salonName} worth Rs. ${valRs} is ready! Code: ${v.voucherCode} (valid till ${validTillDisplay}).`;
+
+    const msg = await WaMessage.create({
+      businessId: bill.businessId,
+      conversationId: conversation._id,
+      direction: 'out',
+      kind: 'text',
+      text,
+      origin: 'transactional',
+      originId: bill._id,
+      status: 'queued',
+    });
+
+    await AutomationSend.create({
+      _id: dedupeId,
+      businessId: bill.businessId,
+      messageId: msg._id,
+      at: new Date(),
+    });
+
+    await whatsappSendQueue().add(
+      'send',
+      { messageId: msg._id.toString() },
+      { jobId: msg._id.toString() }
+    );
+  }
 }

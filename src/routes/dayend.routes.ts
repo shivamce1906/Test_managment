@@ -8,6 +8,7 @@ import {
   createExpenseSchema,
   updateExpenseSchema,
   createRecurringExpenseSchema,
+  logRecurringExpenseSchema,
   createPettyCashSchema,
   submitDayClosureSchema,
   reopenDayClosureSchema,
@@ -30,6 +31,7 @@ dayendRouter.delete('/expenses/:id', requireRole('owner', 'manager'), requirePer
 // 2. Recurring Expenses
 dayendRouter.post('/branches/:branchId/recurring-expenses', requireBranchAccess, requireRole('owner', 'manager'), validate({ body: createRecurringExpenseSchema }), DayendController.createRecurringExpense);
 dayendRouter.get('/branches/:branchId/recurring-expenses', requireBranchAccess, DayendController.getRecurringExpenses);
+dayendRouter.post('/branches/:branchId/recurring-expenses/:id/log', requireBranchAccess, requireRole('owner', 'manager'), validate({ body: logRecurringExpenseSchema }), DayendController.logRecurringExpenseThisMonth);
 
 // 3. Petty Cash Entries
 dayendRouter.post('/branches/:branchId/petty-cash', requireBranchAccess, validate({ body: createPettyCashSchema }), DayendController.createPettyCash);
@@ -40,3 +42,6 @@ dayendRouter.get('/branches/:branchId/closures/:date', validate({ params: closur
 dayendRouter.post('/branches/:branchId/closures/:date/submit', validate({ params: closureParamsSchema }), requireBranchAccess, validate({ body: submitDayClosureSchema }), DayendController.submitDayClosure);
 dayendRouter.post('/branches/:branchId/closures/:date/approve', validate({ params: closureParamsSchema }), requireBranchAccess, requireRole('owner', 'manager'), DayendController.approveDayClosure);
 dayendRouter.post('/branches/:branchId/closures/:date/reopen', validate({ params: closureParamsSchema }), requireBranchAccess, requireRole('owner', 'manager'), requirePermission('manageFinance'), validate({ body: reopenDayClosureSchema }), DayendController.reopenDayClosure);
+
+// 5. Day-End WhatsApp Report Send Logs
+dayendRouter.get('/dayend/report-logs', requireRole('owner', 'manager'), DayendController.getReportLogs);

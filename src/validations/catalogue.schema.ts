@@ -33,12 +33,21 @@ export const reorderCategoriesSchema = z.object({
   })),
 });
 
+export const serviceVariantSchema = z.object({
+  _id: objectIdSchema.optional(),
+  name: z.string().trim().min(1),
+  pricePaise: z.number().int().nonnegative(),
+  durationMin: z.number().int().min(5).max(480).optional(),
+  active: z.boolean().default(true),
+});
+
 export const createServiceSchema = z.object({
   categoryId: objectIdSchema,
   name: z.string().min(1),
   gender: z.enum(['men', 'women', 'unisex']),
   basePricePaise: z.number().int().nonnegative(),
   durationMin: z.number().int().min(5).max(480),
+  variants: z.array(serviceVariantSchema).optional(),
   branchPrices: z.array(z.object({
     branchId: objectIdSchema,
     pricePaise: z.number().int().nonnegative().optional(),
@@ -60,6 +69,7 @@ export const updateServiceSchema = z.object({
   gender: z.enum(['men', 'women', 'unisex']).optional(),
   basePricePaise: z.number().int().nonnegative().optional(),
   durationMin: z.number().int().min(5).max(480).optional(),
+  variants: z.array(serviceVariantSchema).optional(),
   branchPrices: z.array(z.object({
     branchId: objectIdSchema,
     pricePaise: z.number().int().nonnegative().optional(),
@@ -119,6 +129,12 @@ export const createProductSchema = z.object({
     branchId: objectIdSchema,
     qty: z.number().int().nonnegative(),
   })).optional(),
+  preferredVendorId: objectIdSchema.nullable().optional(),
+  openingStock: z.array(z.object({
+    branchId: objectIdSchema,
+    pool: z.enum(['retail', 'consumable']).optional(),
+    qty: z.number().int().nonnegative(),
+  })).optional(),
   active: z.boolean().default(true),
 });
 
@@ -140,6 +156,7 @@ export const updateProductSchema = z.object({
     branchId: objectIdSchema,
     qty: z.number().int().nonnegative(),
   })).optional(),
+  preferredVendorId: objectIdSchema.nullable().optional(),
   active: z.boolean().optional(),
 });
 

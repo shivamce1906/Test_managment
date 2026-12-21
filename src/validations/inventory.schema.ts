@@ -75,7 +75,7 @@ export const stockQuerySchema = z.object({
 export const stockMovementsQuerySchema = z.object({
   productId: objectIdSchema.optional(),
   pool: z.enum(['retail', 'consumable']).optional(),
-  type: z.enum(['purchase', 'sale', 'service_use', 'transfer_out', 'transfer_in', 'adjust', 'internal_use', 'cancel_reverse', 'audit', 'imported']).optional(),
+  type: z.enum(['purchase', 'sale', 'service_use', 'transfer_out', 'transfer_in', 'adjust', 'internal_use', 'cancel_reverse', 'refund_restock', 'audit', 'imported']).optional(),
   businessDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   limit: z.coerce.number().int().min(1).max(200).default(50),
   skip: z.coerce.number().int().min(0).default(0),

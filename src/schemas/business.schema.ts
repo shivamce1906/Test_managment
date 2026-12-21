@@ -88,7 +88,7 @@ export const updateBusinessSettingsSchema = z.object({
   automationGuards: z.object({
     quietStart: z.string().optional(),
     quietEnd: z.string().optional(),
-    maxMarketingPerDay: z.number().int().nonnegative().optional(),
+    maxMarketingPerDay: z.number().int().min(0).max(1).optional(),
   }).optional(),
   ownerWhatsappPhone: z.string().optional(),
 });

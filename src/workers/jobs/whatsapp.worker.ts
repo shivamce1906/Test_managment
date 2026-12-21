@@ -1,7 +1,7 @@
 import { Worker, Job } from 'bullmq';
 import { Types } from 'mongoose';
 import ExcelJS from 'exceljs';
-import { getBullConnection, sendInstantBroadcastMessage, fetchInstantBroadcastTemplates, s3Adapter } from '../../integrations';
+import { getBullConnection, getRedisClient, sendInstantBroadcastMessage, fetchInstantBroadcastTemplates, s3Adapter } from '../../integrations';
 import {
   WaMessage,
   WaNumber,
@@ -16,10 +16,11 @@ import {
   MarketingSegment,
   AutomationSend,
 } from '../../models';
-import { logger, decrypt, getBusinessDate, normalizePhone } from '../../utils';
+import { logger, decrypt, getBusinessDate, formatDisplayDate, normalizePhone } from '../../utils';
 import { toObjectId } from '../../services';
 import { segmentationService } from '../../services/segmentation.service';
 import { defaultChatBranchId } from '../../services/whatsapp.service';
+import { emitToBranch } from '../../socket';
 import { whatsappSendQueue, campaignSendQueue } from '../queues';
 
 function parseClockMinutes(hhmm: string | undefined, fallback: number): number {
@@ -205,6 +206,17 @@ export function createWhatsAppWorker(): Worker {
           }
         }
 
+        // Transient network / 429 / 5xx errors: throw so BullMQ retries with backoff
+        if (!response.success && response.retryable) {
+          message.error = response.error || 'Transient Instant Broadcast error';
+          if (isLastAttempt) {
+            message.status = 'failed';
+          }
+          await message.save();
+          await finish('failed', 0, isLastAttempt);
+          throw new Error(message.error);
+        }
+
         // Rejected by Instant Broadcast or Meta: retrying would fail the same way
         if (!response.success) {
           message.status = 'failed';
@@ -215,24 +227,43 @@ export function createWhatsAppWorker(): Worker {
           return;
         }
 
+        const sentAt = new Date();
         message.status = 'sent';
         message.providerMessageId = response.providerMessageId || `ib_${Date.now()}`;
         message.costPaise = response.costPaise || 80;
         await message.save();
+
+        await WaConversation.updateOne(
+          { _id: conversation._id, businessId: message.businessId },
+          { $max: { lastMessageAt: sentAt } }
+        );
+        emitToBranch(message.businessId.toString(), conversation.branchId.toString(), 'wa:new_message', {
+          conversationId: conversation._id,
+          message,
+        });
+        emitToBranch(message.businessId.toString(), conversation.branchId.toString(), 'wa:conversation_update', {
+          conversationId: conversation._id,
+          lastMessageAt: sentAt,
+          numberId: conversation.numberId,
+        });
+        await getRedisClient().incr(`chg:${message.businessId}:whatsapp`).catch(() => {});
+
         if (!response.lowBalance) await clearLowBalance(numberDoc);
         await finish('sent', message.costPaise);
 
         logger.info({ messageId, providerMessageId: message.providerMessageId }, 'WhatsApp message sent successfully via Instant Broadcast');
       } catch (err: any) {
         logger.error({ err, messageId }, 'Failed to send WhatsApp message via Instant Broadcast');
-        message.status = 'failed';
         message.error = err.message || 'Send error';
+        if (isLastAttempt) {
+          message.status = 'failed';
+        }
         await message.save();
         await finish('failed', 0, isLastAttempt);
         throw err; // retry with BullMQ
       }
     },
-    { connection: connection as any, concurrency: 5 }
+    { connection: connection as any, concurrency: 10, limiter: { max: 25, duration: 1000 } }
   );
 
   return worker;
@@ -373,37 +404,51 @@ export function createCampaignWorker(): Worker {
       }).limit(5000);
 
       const todayIst = getBusinessDate(now);
-      const maxMarketingPerDay = business?.automationGuards?.maxMarketingPerDay ?? 1;
+      const maxMarketingPerDay = Math.min(1, Math.max(0, business?.automationGuards?.maxMarketingPerDay ?? 1));
       let count = 0;
 
-      for (const cust of customers) {
-        if (!cust.phone) continue;
+      // Pre-fetch existing conversations in one query to avoid per-customer round-trips
+      const phones = Array.from(new Set(customers.map((c) => c.phone).filter(Boolean) as string[]));
+      const existingConvs = phones.length
+        ? await WaConversation.find({ businessId: bId, numberId: campaign.numberId, phone: { $in: phones } })
+        : [];
+      const convByPhone = new Map(existingConvs.map((c) => [c.phone, c]));
 
-        // Respect pause if owner paused mid-run
-        const latestCampaign = await Campaign.findOne({ _id: cId, businessId: bId }).select('status');
-        if (!latestCampaign || latestCampaign.status === 'paused' || latestCampaign.status === 'cancelled') {
-          return;
+      for (let idx = 0; idx < customers.length; idx++) {
+        const cust = customers[idx];
+        if (!cust.phone || maxMarketingPerDay <= 0) continue;
+
+        // Respect pause if owner paused mid-run (check every 25 customers to reduce DB load)
+        if (idx % 25 === 0) {
+          const latestCampaign = await Campaign.findOne({ _id: cId, businessId: bId }).select('status');
+          if (!latestCampaign || latestCampaign.status === 'paused' || latestCampaign.status === 'cancelled') {
+            return;
+          }
         }
 
-        // Campaign dedupe
+        const msgId = new Types.ObjectId();
         const dedupeKey = `mkt:${cId}:${cust._id}`;
-        const alreadySent = await AutomationSend.findById(dedupeKey);
-        if (alreadySent) continue;
+        const capKey = `mktcap:${bId}:${cust._id}:${todayIst}`;
 
-        // Business-wide daily marketing cap guard
-        const dailyCapCount = await AutomationSend.countDocuments({
-          businessId: bId,
-          _id: { $regex: `^mktcap:${cust._id}:${todayIst}:` },
-        });
-        if (dailyCapCount >= maxMarketingPerDay) continue;
+        // Atomic campaign dedupe claim
+        try {
+          await AutomationSend.create({ _id: dedupeKey, businessId: bId, messageId: msgId, at: new Date() });
+        } catch (err: any) {
+          if (err?.code === 11000) continue;
+          throw err;
+        }
+
+        // Atomic business-wide daily marketing cap claim (max 1/day)
+        try {
+          await AutomationSend.create({ _id: capKey, businessId: bId, messageId: msgId, at: new Date() });
+        } catch (err: any) {
+          await AutomationSend.deleteOne({ _id: dedupeKey }).catch(() => {});
+          if (err?.code === 11000) continue;
+          throw err;
+        }
 
         // Upsert conversation
-        let conversation = await WaConversation.findOne({
-          businessId: bId,
-          numberId: campaign.numberId,
-          phone: cust.phone,
-        });
-
+        let conversation = convByPhone.get(cust.phone);
         if (!conversation) {
           const branchId = await defaultChatBranchId(bId, campaignNumber ?? {});
           conversation = await WaConversation.create({
@@ -415,6 +460,7 @@ export function createCampaignWorker(): Worker {
             lastMessageAt: new Date(),
             unread: 0,
           });
+          convByPhone.set(cust.phone, conversation);
         }
 
         // Variable replacement
@@ -436,12 +482,13 @@ export function createCampaignWorker(): Worker {
                     : `₹${(offer.discountValue / 100).toFixed(0)}`
                   : ''
               )
-              .replace(/{{expiry_date}}/gi, offer ? offer.validTill.toISOString().split('T')[0] : '');
+              .replace(/{{expiry_date}}/gi, offer ? formatDisplayDate(offer.validTill) : '');
             templateVars.push(val);
           }
         }
 
         const msg = await WaMessage.create({
+          _id: msgId,
           businessId: bId,
           conversationId: conversation._id,
           direction: 'out',
@@ -453,23 +500,10 @@ export function createCampaignWorker(): Worker {
           status: 'queued',
         });
 
-        await AutomationSend.create({
-          _id: dedupeKey,
-          businessId: bId,
-          messageId: msg._id,
-          at: new Date(),
-        });
-        await AutomationSend.create({
-          _id: `mktcap:${cust._id}:${todayIst}:${msg._id}`,
-          businessId: bId,
-          messageId: msg._id,
-          at: new Date(),
-        });
-
         await whatsappSendQueue().add(
           'send',
           { messageId: msg._id.toString() },
-          { jobId: msg._id.toString() }
+          { jobId: msg._id.toString(), priority: 10 }
         );
         count++;
       }

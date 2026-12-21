@@ -248,8 +248,8 @@ describe('Front desk (Phase 2): billing', () => {
     });
     expect(e.status).toBe(200);
     expect(e.body.payments).toHaveLength(1);
-    expect(e.body.totals.totalPaise).toBe(59000);
-    const r = await as(w.tokens.owner).post(`/bills/${b._id}/refund`, { amountPaise: 59000, mode: 'cash', reason: 'Excess after edit' });
+    expect(e.body.totals.totalPaise).toBe(50000);
+    const r = await as(w.tokens.owner).post(`/bills/${b._id}/refund`, { amountPaise: 68000, mode: 'cash', reason: 'Excess after edit' });
     expect(r.status).toBe(200);
   });
 

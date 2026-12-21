@@ -76,6 +76,7 @@ export function authenticate(options: { required?: boolean } = { required: true 
           email: user.email,
           branchId: user.branchLoginFor ? user.branchLoginFor.toString() : undefined,
           branchIds: (user.branchIds || []).map((b) => b.toString()),
+          staffId: user.staffId ? user.staffId.toString() : undefined,
           flags: user.flags,
           ip,
           userAgent,

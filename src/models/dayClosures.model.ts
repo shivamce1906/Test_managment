@@ -6,6 +6,7 @@ export interface IDayClosureExpected {
   cashPaise: number;
   upiPaise: number;
   cardPaise: number;
+  bankPaise?: number;
 }
 
 export interface IDayClosureCounted {
@@ -13,12 +14,14 @@ export interface IDayClosureCounted {
   denominations: Record<string, number>;
   upiPaise: number;
   cardPaise: number;
+  bankPaise?: number;
 }
 
 export interface IDayClosureDiff {
   cashPaise: number;
   upiPaise: number;
   cardPaise: number;
+  bankPaise?: number;
 }
 
 export interface IDayClosure extends Document {
@@ -29,6 +32,9 @@ export interface IDayClosure extends Document {
   counted?: IDayClosureCounted;
   diff?: IDayClosureDiff;
   diffReason?: string;
+  countStale?: boolean;
+  depositPaise?: number;
+  carryForwardPaise?: number;
   status: 'open' | 'submitted' | 'approved';
   submittedBy?: Types.ObjectId;
   approvedBy?: Types.ObjectId;
@@ -56,19 +62,25 @@ const dayClosureSchema = new Schema<IDayClosure>(
       cashPaise: { type: Number, default: 0, required: true },
       upiPaise: { type: Number, default: 0, required: true },
       cardPaise: { type: Number, default: 0, required: true },
+      bankPaise: { type: Number, default: 0 },
     },
     counted: {
       cashPaise: { type: Number },
       denominations: { type: Schema.Types.Mixed },
       upiPaise: { type: Number },
       cardPaise: { type: Number },
+      bankPaise: { type: Number },
     },
     diff: {
       cashPaise: { type: Number },
       upiPaise: { type: Number },
       cardPaise: { type: Number },
+      bankPaise: { type: Number },
     },
     diffReason: { type: String },
+    countStale: { type: Boolean, default: false },
+    depositPaise: { type: Number },
+    carryForwardPaise: { type: Number },
     status: { type: String, enum: ['open', 'submitted', 'approved'], default: 'open', required: true },
     submittedBy: { type: Schema.Types.ObjectId, ref: 'users' },
     approvedBy: { type: Schema.Types.ObjectId, ref: 'users' },
